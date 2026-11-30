@@ -211,6 +211,11 @@ def test_static_root_and_assets(seeded_db: Path) -> None:
     assert "setGameOutcomeFilter" in js.text
     assert "loadCoachBudget" in js.text
     assert "saveCoachBudget" in js.text
+    assert "classifyCoachErrorTitle" in js.text
+    assert "Budget Limit Reached" in js.text
+    assert "AI Coach Not Configured" in js.text
+    assert "AI Coach Timed Out" in js.text
+    assert "Provider Error" in js.text
     assert "clearGameFilters" in js.text
 
 

@@ -106,17 +106,43 @@ uv run python -m chess_bot.cli explore --game-id "<GAME_ID>" --source masters
 uv run python -m chess_bot.cli explore --game-id "<GAME_ID>" --json
 ```
 
-### Local Web UI (`serve`)
+### Local Web UI & AI Coach (`serve`)
 
 ```sh
-# Launch the local FastAPI Web UI (Analyze board + eval/entropy chart, SM-2 Train board, Profile dashboard)
+# Launch the local FastAPI Web UI (Analyze board + eval/entropy chart, SM-2 Train board, Profile dashboard, AI Coach)
 uv run python -m chess_bot.cli serve
 
 # Bind to a custom host, port, or SQLite database path
 uv run python -m chess_bot.cli serve --host 127.0.0.1 --port 8080 --db data/chess_bot.db
 ```
 
-Then open `http://127.0.0.1:8000` in your browser. Use `←` / `→` / `Home` / `End` keys to step through moves and `F` to flip the board.
+Then open `http://127.0.0.1:8000` in your browser:
+- **Analyze Tab:** Step through plies with `←` / `→` / `Home` / `End` (or click on the move list or eval/entropy chart) and press `F` to flip the board. Click **✦ Ask Coach** on any ply to get a grounded coaching explanation translating deterministic board facts, Stockfish PV, and profile tendencies into plain English.
+- **AI Coach Budget Guard:** A compact indicator in the top bar (`Coach: 3/30 · $0.01/$1.00`) lets you inspect daily request counts, monthly spend, and edit caps (`max_requests_per_day`, `max_monthly_usd`, `max_output_tokens`) directly from the UI. Cached responses cost 0 requests / $0 and bypass limits.
+- **Train Tab (SM-2):** Solve tactical puzzles generated from your own blunders and rate recall quality (0..5).
+- **Profile Tab:** View Bayesian phase skill curves, panic thresholds, tilt streaks, and top opening/tactical leaks.
+
+### AI Coach Configuration
+
+Set your provider and key in `.env` (copied from `.env.example`):
+
+```dotenv
+# Provider selection: "gemini" (default) or "openai"
+COACH_PROVIDER=gemini
+COACH_MODEL=gemini-3.5-flash-lite
+GEMINI_API_KEY=your_gemini_api_key_here
+
+# Alternatively, for OpenAI or OpenAI-compatible gateways:
+# COACH_PROVIDER=openai
+# COACH_MODEL=gpt-4o-mini
+# OPENAI_API_KEY=your_openai_api_key_here
+# COACH_BASE_URL=https://api.openai.com/v1
+
+# Budget guard defaults (overridable in SQLite via UI popover):
+COACH_MAX_REQUESTS_PER_DAY=30
+COACH_MAX_MONTHLY_USD=1.00
+COACH_MAX_OUTPUT_TOKENS=600
+```
 
 ### Manage SQLite Storage (`db`)
 
@@ -142,4 +168,4 @@ Pass `--db /path/to/custom.db` or set `CHESS_BOT_DB_PATH` to override the defaul
 | **Phase 3 (Useful)** | Time-pressure modeling ($P_t$), move time anomalies, Shannon positional entropy (`multipv=5`), SQLite/CLI persistence, local FastAPI dark-mode Web UI (`serve` CLI) | ✅ Completed |
 | **Phase 4 (Optimistic)** | Bayesian phase skill profile, logistic panic-threshold regression, tilt/fatigue streak detection, top Elo leaks, SM-2 blunder puzzle trainer (`profile` & `train` CLI) | ✅ Completed |
 | **Phase 5 (Incredible)** | Lichess Opening Explorer comparison (`masters` & `lichess`), opening deviation detection, GM model game retrieval, SQLite `explorer_cache`, `explore` CLI | ✅ Completed |
-| **Phase 6 (Magnificent)** | Grounded AI Coach explanations backed by deterministic board facts, Stockfish PV, and user profile stats | ⏳ Pending |
+| **Phase 6 (Magnificent)** | Grounded AI Coach explanations backed by deterministic board facts, Stockfish PV, user profile stats, SQLite response cache, and configurable credit/budget guard | ✅ Completed |

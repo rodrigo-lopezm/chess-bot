@@ -141,7 +141,10 @@
     }
     if (!resp.ok) {
       const msg = (data && (data.detail || data.error)) || `HTTP ${resp.status}`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = resp.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -2240,15 +2243,43 @@
     }
   }
 
+  function classifyCoachErrorTitle(err) {
+    const status = err && typeof err.status === "number" ? err.status : null;
+    const code = err && err.data && typeof err.data.error === "string" ? err.data.error : "";
+    const msg = String((err && err.message) || "").toLowerCase();
+
+    if (status === 429 || code === "coach_budget_exceeded") {
+      return "Budget Limit Reached";
+    }
+    if (status === 503) {
+      return "AI Coach Not Configured";
+    }
+    if (msg.includes("timed out") || msg.includes("timeout")) {
+      return "AI Coach Timed Out";
+    }
+    if (status === 502) {
+      return "Provider Error";
+    }
+    if (status === 404) {
+      return "Move Not Found";
+    }
+    return "AI Coach Error";
+  }
+
   function renderMoveCoachBox(note) {
     const coachBoxEl = $("inspector-coach-box");
     if (!coachBoxEl) return;
 
     if (note.error) {
+      const errorTitle = note.errorTitle || "AI Coach Error";
+      const statusBadge = note.errorStatus
+        ? `<span class="coach-explanation-badge">HTTP ${escapeHtml(note.errorStatus)}</span>`
+        : "";
       coachBoxEl.className = "coach-explanation-box coach-error";
       coachBoxEl.innerHTML = `
         <div class="coach-explanation-header">
-          <strong>AI Coach Blocked</strong>
+          <strong>${escapeHtml(errorTitle)}</strong>
+          ${statusBadge}
         </div>
         <p class="coach-explanation-text">${escapeHtml(note.error)}</p>
       `;
@@ -2304,7 +2335,11 @@
       }
       renderMoveCoachBox(data);
     } catch (err) {
-      const errNote = { error: err.message || "AI Coach request failed." };
+      const errNote = {
+        error: (err && err.message) || "AI Coach request failed.",
+        errorTitle: classifyCoachErrorTitle(err),
+        errorStatus: err && typeof err.status === "number" ? err.status : null,
+      };
       renderMoveCoachBox(errNote);
       loadCoachBudget(false);
     } finally {
