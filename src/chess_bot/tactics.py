@@ -385,11 +385,12 @@ def get_mate_in_1_moves(board: chess.Board) -> list[chess.Move]:
     """Return all legal moves for ``board.turn`` that deliver immediate checkmate."""
     if board.is_checkmate() or board.is_stalemate():
         return []
+    sim = board.copy(stack=False)
     mate_moves: list[chess.Move] = []
-    for move in board.legal_moves:
-        board.push(move)
-        is_mate = board.is_checkmate()
-        board.pop()
+    for move in list(sim.legal_moves):
+        sim.push(move)
+        is_mate = sim.is_checkmate()
+        sim.pop()
         if is_mate:
             mate_moves.append(move)
     return mate_moves
@@ -540,6 +541,28 @@ def detect_allowed_mate(
     return facts
 
 
+def _select_legal_capture_san(
+    board_before: chess.Board,
+    target_square: chess.Square,
+    best_move: Optional[chess.Move],
+) -> Optional[str]:
+    """Return the SAN of the best legal move on ``board_before`` capturing ``target_square``."""
+    capture_moves = [
+        m for m in board_before.legal_moves if m.to_square == target_square
+    ]
+    if not capture_moves:
+        return None
+    if best_move is not None and best_move in capture_moves:
+        return board_before.san(best_move)
+
+    def _capturer_value(m: chess.Move) -> int:
+        piece = board_before.piece_at(m.from_square)
+        return PIECE_VALUES[piece.piece_type] if piece is not None else 999
+
+    chosen = min(capture_moves, key=_capturer_value)
+    return board_before.san(chosen)
+
+
 def detect_missed_blunder(
     board_before: chess.Board,
     move: chess.Move,
@@ -552,78 +575,96 @@ def detect_missed_blunder(
 ) -> list[str]:
     """Detect if the played move missed an opponent blunder or tactical punish.
 
-    Checks:
+    Checks (all evaluated on the exact pre-move ``board_before`` for ``board_before.turn``):
     1. Missed checkmate in 1 (side to move on ``board_before`` had mate in 1).
     2. Missed free/hanging piece left by opponent on the previous turn.
     3. Missed engine tactical punish (advantage dropped significantly or missed best move).
 
     Args:
         board_before: The board position before the move was played (player's turn).
-        move: The move actually played.
-        best_move: The engine's recommended best move.
+        move: The move actually played (must be legal on ``board_before``).
+        best_move: The engine's recommended best move on ``board_before``.
         score_cp_before: Centipawn score before the move (mover POV).
         score_cp_after: Centipawn score after the move (mover POV).
         score_mate_before: Mate score before the move (mover POV).
         score_mate_after: Mate score after the move (mover POV).
-        pv: Principal variation from the engine.
+        pv: Optional principal variation (unused here; kept for signature compatibility).
 
     Returns:
         List of human-readable fact strings describing missed blunders.
+
+    Raises:
+        ValueError: If ``move`` is not legal on ``board_before``.
     """
+    pre_board = board_before.copy(stack=False)
+    if move not in pre_board.legal_moves:
+        raise ValueError(
+            f"illegal move {move.uci()} for pre-move board ({pre_board.fen()})"
+        )
+
+    valid_best_move = (
+        best_move
+        if best_move is not None and best_move in pre_board.legal_moves
+        else None
+    )
+
     facts: list[str] = []
-    player_color = board_before.turn
+    player_color = pre_board.turn
     enemy_color = not player_color
     player_name = _color_name(player_color)
+    played_san = pre_board.san(move)
 
-    # 1. Mate-in-1 check for the side actually to move on `board_before`
-    mate_in_1_moves = get_mate_in_1_moves(board_before)
+    # 1. Mate-in-1 check for the side actually to move on `pre_board`
+    mate_in_1_moves = get_mate_in_1_moves(pre_board)
     if move in mate_in_1_moves:
         # Player delivered checkmate; nothing was missed.
         return []
 
     if mate_in_1_moves:
         preferred = (
-            best_move
-            if best_move is not None and best_move in mate_in_1_moves
+            valid_best_move
+            if valid_best_move is not None and valid_best_move in mate_in_1_moves
             else mate_in_1_moves[0]
         )
-        best_mate_san = _format_mate_san(board_before, preferred)
-        played_san = board_before.san(move)
+        best_mate_san = _format_mate_san(pre_board, preferred)
         facts.append(
             f"Missed checkmate: {player_name} could have played {best_mate_san} instead of {played_san}"
         )
         return facts
 
-    if best_move is not None and move == best_move:
+    if valid_best_move is not None and move == valid_best_move:
         # Player executed the best move; did not miss the blunder
         return []
 
     # 2. Missed hanging piece left by opponent
-    opponent_hanging = get_hanging_pieces(board_before, color=enemy_color)
+    opponent_hanging = get_hanging_pieces(pre_board, color=enemy_color)
     for hp in opponent_hanging:
         # Was the hanging piece captured by the player's move?
         if move.to_square == hp.square:
             continue
 
-        # Could the player legally capture this piece?
-        can_capture = any(
-            m.to_square == hp.square for m in board_before.legal_moves
-        )
-        if not can_capture:
+        capture_san = _select_legal_capture_san(pre_board, hp.square, valid_best_move)
+        if capture_san is None:
             continue
 
-        # If best_move captures it or best_move punishes with high advantage
-        is_best_capture = best_move is not None and best_move.to_square == hp.square
-        if is_best_capture or hp.piece_value >= 3 or hp.reason == "undefended":
-            played_san = board_before.san(move)
-            best_san = board_before.san(best_move) if best_move else f"taking on {hp.square_name}"
+        is_best_capture = (
+            valid_best_move is not None and valid_best_move.to_square == hp.square
+        )
+        # When an engine best_move is available and chooses not to capture a 1-point pawn,
+        # avoid false-positive "missed free piece" noise on that pawn.
+        should_report = (
+            is_best_capture
+            or hp.piece_value >= 3
+            or (valid_best_move is None and hp.reason == "undefended")
+        )
+        if should_report:
             facts.append(
-                f"Missed free piece: opponent left hanging {hp.piece_name} on {hp.square_name} ({best_san}), played {played_san}"
+                f"Missed free piece: opponent left hanging {hp.piece_name} on {hp.square_name} ({capture_san}), played {played_san}"
             )
             break
 
     # 3. Missed tactical punish indicated by engine evaluation swing or best_move
-    if not facts and best_move is not None:
+    if not facts and valid_best_move is not None:
         # Significant eval drop: e.g. was winning (+200 cp or mate) and dropped >= 150 cp or lost mate
         had_winning_eval = (score_cp_before is not None and score_cp_before >= 200) or (
             score_mate_before is not None and score_mate_before > 0
@@ -647,8 +688,7 @@ def detect_missed_blunder(
         )
 
         if had_winning_eval and eval_dropped:
-            best_san = board_before.san(best_move)
-            played_san = board_before.san(move)
+            best_san = pre_board.san(valid_best_move)
             facts.append(
                 f"Missed tactical punish: engine recommended {best_san}, played {played_san}"
             )
@@ -672,24 +712,22 @@ def extract_tactical_facts(
 ) -> list[str]:
     """Extract deterministic tactical board facts for an evaluated move.
 
-    Aggregates:
-    - Tactical fork creation by the moved piece
-    - Tactical pin creation by the moved piece
-    - Capturing a hanging enemy piece (excluding recaptures in multi-move exchanges)
-    - Blundering a friendly piece (leaving it hanging, without exchange/tautology noise)
-    - Allowing checkmate / mate threats (attributed to the side delivering mate)
-    - Missing opponent blunders
+    Pre-move checks (``best_move``, missed mates, missed captures, capture classification)
+    always inspect the exact pre-move state for ``board_before.turn``.
+    Post-move checks (forks, pins, hanging pieces, allowed mates, post-move ``pv``)
+    always inspect the post-move state after ``board.push(move)``.
 
     Args:
-        board_before: Position before the move.
-        move: Move made.
-        board_after: Position after the move (computed automatically if None).
-        best_move: Stockfish best move in board_before.
+        board_before: Exact position before ``move`` (mover's turn).
+        move: Legal move played on ``board_before``.
+        board_after: Optional position after ``move`` (validated if provided, otherwise
+            computed by pushing ``move`` onto a copy of ``board_before``).
+        best_move: Stockfish best move on ``board_before``.
         score_cp_before: Centipawn score before move (mover POV).
         score_cp_after: Centipawn score after move (mover POV).
         score_mate_before: Mate score before move (mover POV).
         score_mate_after: Mate score after move (mover POV).
-        pv: Stockfish principal variation after move.
+        pv: Stockfish principal variation starting from the post-move position.
         previous_move: Optional immediately preceding move (auto-detected from
             ``board_before.move_stack`` when omitted).
         previous_was_capture: Optional flag indicating whether ``previous_move``
@@ -697,23 +735,40 @@ def extract_tactical_facts(
 
     Returns:
         List of human-readable tactical fact strings.
+
+    Raises:
+        ValueError: If ``move`` is illegal on ``board_before`` or an explicit
+            ``board_after`` does not match pushing ``move`` onto ``board_before``.
     """
+    pre_board = board_before.copy()
+    if move not in pre_board.legal_moves:
+        raise ValueError(
+            f"illegal move {move.uci()} for pre-move board ({pre_board.fen()})"
+        )
+
+    post_board = pre_board.copy()
+    post_board.push(move)
+    if board_after is not None:
+        if (
+            board_after.board_fen() != post_board.board_fen()
+            or board_after.turn != post_board.turn
+        ):
+            raise ValueError(
+                "board_after does not match the position after pushing move onto board_before"
+            )
+
     facts: list[str] = []
 
-    if board_after is None:
-        board_after = board_before.copy()
-        board_after.push(move)
-
-    player_color = board_before.turn
+    player_color = pre_board.turn
     enemy_color = not player_color
-    moved_piece = board_before.piece_at(move.from_square)
+    moved_piece = pre_board.piece_at(move.from_square)
     moved_piece_name = (
         chess.piece_name(moved_piece.piece_type) if moved_piece else "piece"
     )
 
-    is_capture = board_before.is_capture(move)
+    is_capture = pre_board.is_capture(move)
     prev_capture_sq = _previous_capture_square(
-        board_before,
+        pre_board,
         previous_move=previous_move,
         previous_was_capture=previous_was_capture,
     )
@@ -723,14 +778,14 @@ def extract_tactical_facts(
         and move.to_square == prev_capture_sq
     )
     moved_piece_val = PIECE_VALUES[moved_piece.piece_type] if moved_piece else 0
-    captured_piece_val = _captured_piece_value(board_before, move) if is_capture else 0
+    captured_piece_val = _captured_piece_value(pre_board, move) if is_capture else 0
     is_equal_or_winning_capture = is_capture and captured_piece_val >= moved_piece_val
-    delivered_checkmate = board_after.is_checkmate()
+    delivered_checkmate = post_board.is_checkmate()
 
-    # 1. Did the move capture a hanging enemy piece?
+    # 1. Did the move capture a hanging enemy piece? (evaluated on pre_board)
     # Suppress duplicate capture noise during consecutive recaptures on the same square.
     if not is_exchange_recapture:
-        hanging_before = get_hanging_pieces(board_before, color=enemy_color)
+        hanging_before = get_hanging_pieces(pre_board, color=enemy_color)
         for hp in hanging_before:
             if move.to_square == hp.square:
                 facts.append(f"Captured hanging {hp.piece_name} on {hp.square_name}")
@@ -739,8 +794,8 @@ def extract_tactical_facts(
     if delivered_checkmate:
         return facts
 
-    # 2. Did the move execute a tactical fork?
-    forks_after = get_forks(board_after, color=player_color)
+    # 2. Did the move execute a tactical fork? (evaluated on post_board)
+    forks_after = get_forks(post_board, color=player_color)
     for f in forks_after:
         if f.forker_square == move.to_square:
             targets_desc = ", ".join(
@@ -751,8 +806,8 @@ def extract_tactical_facts(
                 f"Fork: {f.forker_piece_name} on {f.forker_square_name} forks {targets_desc}"
             )
 
-    # 3. Did the move create a pin?
-    pins_after = get_pins(board_after, color=enemy_color)
+    # 3. Did the move create a pin? (evaluated on post_board)
+    pins_after = get_pins(post_board, color=enemy_color)
     for p in pins_after:
         if p.pinner_square == move.to_square:
             pin_type = "Absolute pin" if p.is_absolute else "Relative pin"
@@ -760,8 +815,8 @@ def extract_tactical_facts(
                 f"{pin_type}: {moved_piece_name} on {p.pinner_square_name} pins {p.pinned_piece_name} on {p.pinned_square_name} to {p.target_piece_name}"
             )
 
-    # 4. Did the move hang a friendly piece?
-    hanging_after = get_hanging_pieces(board_after, color=player_color)
+    # 4. Did the move hang a friendly piece? (evaluated on post_board)
+    hanging_after = get_hanging_pieces(post_board, color=player_color)
     for hp in hanging_after:
         if hp.square == move.to_square:
             # Equal or winning trades/recaptures do not "hang" the capturing piece.
@@ -771,18 +826,18 @@ def extract_tactical_facts(
         else:
             facts.append(_format_hanging_fact("Exposes hanging", hp))
 
-    # 5. Allowed mates (board_after is enemy's turn; score_mate_after is mover POV)
+    # 5. Allowed mates (post_board is enemy's turn; score_mate_after is mover POV)
     allowed_mates = detect_allowed_mate(
-        board_after,
+        post_board,
         score_mate=score_mate_after,
         pv=pv,
         perspective=player_color,
     )
     facts.extend(allowed_mates)
 
-    # 6. Missed opponent blunders
+    # 6. Missed opponent blunders (evaluated strictly on pre_board)
     missed_blunders = detect_missed_blunder(
-        board_before=board_before,
+        board_before=pre_board,
         move=move,
         best_move=best_move,
         score_cp_before=score_cp_before,

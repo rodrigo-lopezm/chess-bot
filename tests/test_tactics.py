@@ -176,9 +176,9 @@ def test_detect_missed_blunder_not_triggered_when_best_move_played() -> None:
 
 
 def test_extract_tactical_facts_integration() -> None:
-    # 1. Move executes knight fork
-    board_before = chess.Board("r3k3/8/8/2N5/8/8/8/4K3 w - - 0 1")
-    fork_move = chess.Move.from_uci("c5c7")
+    # 1. Move executes knight fork (Nb5-c7+ forking King on e8 and Rook on a8)
+    board_before = chess.Board("r3k3/8/8/1N6/8/8/8/4K3 w - - 0 1")
+    fork_move = chess.Move.from_uci("b5c7")
     facts = extract_tactical_facts(board_before, fork_move)
     assert any("Fork: knight on c7 forks" in f for f in facts)
 
@@ -363,4 +363,102 @@ def test_mate_in_1_and_allowed_mate_side_pov_guards() -> None:
     checkmated = chess.Board("8/4k3/K3n3/8/r7/8/8/1q6 w - - 8 61")
     assert checkmated.is_checkmate()
     assert detect_allowed_mate(checkmated, score_mate=1) == []
+
+
+def test_pre_post_board_invariants_and_legal_validation() -> None:
+    """extract_tactical_facts and detect_missed_blunder enforce pre/post board invariants."""
+    board = chess.Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 4 4")
+    fen_before = board.fen()
+    move = chess.Move.from_uci("a2a3")
+
+    # Never mutates caller's board_before
+    facts = extract_tactical_facts(board, move, best_move=chess.Move.from_uci("f3f7"))
+    assert board.fen() == fen_before
+    assert board.turn == chess.WHITE
+    assert facts == ["Missed checkmate: White could have played Qxf7# instead of a3"]
+
+    # Illegal move for board_before raises ValueError
+    wrong_turn_move = chess.Move.from_uci("c6d4")
+    with pytest.raises(ValueError, match="illegal move"):
+        extract_tactical_facts(board, wrong_turn_move)
+    with pytest.raises(ValueError, match="illegal move"):
+        detect_missed_blunder(board, wrong_turn_move)
+
+    # Mismatched explicit board_after (e.g. still pre-move) raises ValueError
+    with pytest.raises(ValueError, match="board_after does not match"):
+        extract_tactical_facts(board, move, board_after=board.copy())
+
+    # Illegal / wrong-turn best_move is safely ignored without crashing
+    quiet_board = chess.Board()
+    quiet_facts = extract_tactical_facts(
+        quiet_board,
+        chess.Move.from_uci("e2e4"),
+        best_move=chess.Move.from_uci("e7e5"),
+        score_cp_before=300,
+        score_cp_after=0,
+    )
+    assert quiet_facts == []
+
+
+def test_reference_pgn_ply_san_and_capture_attribution() -> None:
+    """Verify exact ply SANs and legal capture attribution across the A_french_man vs Itz_Dko PGN."""
+    import io
+    import chess.pgn
+
+    game = chess.pgn.read_game(io.StringIO(REFERENCE_PGN))
+    assert game is not None
+
+    board = game.board()
+    positions: dict[int, tuple[chess.Board, chess.Move, str]] = {}
+    for ply, node in enumerate(game.mainline(), start=1):
+        pre_snapshot = board.copy()
+        san = board.san(node.move)
+        positions[ply] = (pre_snapshot, node.move, san)
+        # Confirm extract_tactical_facts never mutates board state
+        fen_before = board.fen()
+        extract_tactical_facts(board, node.move)
+        assert board.fen() == fen_before
+        board.push(node.move)
+
+    assert len(positions) == 120
+    assert positions[14][2] == "Nc5"
+    assert positions[19][2] == "Qxe7+"
+    assert positions[65][2] == "Rcc7"
+    assert positions[117][2] == "Ka5"
+    assert positions[118][2] == "Qb1"
+    assert positions[119][2] == "Ka6"
+    assert positions[120][2] == "Ra4#"
+
+    # Ply 14 (7... Nc5): engine best_move Qh4 does NOT capture c4 -> must cite legal capture (bxc4)
+    b14, m14, _ = positions[14]
+    f14 = extract_tactical_facts(b14, m14, best_move=b14.parse_san("Qh4"))
+    assert "Missed free piece: opponent left hanging bishop on c4 (bxc4), played Nc5" in f14
+    assert not any("(Qh4)" in f for f in f14)
+
+    # Ply 19 (10. Qxe7+): engine best_move Nxg7+ captures g7, NOT c4
+    b19, m19, _ = positions[19]
+    f19 = extract_tactical_facts(b19, m19, best_move=b19.parse_san("Nxg7+"))
+    assert "Missed free piece: opponent left hanging pawn on g7 (Nxg7+), played Qxe7+" in f19
+    assert not any("pawn on c4 (Nxg7+)" in f for f in f19)
+
+    # Ply 39 (20. Nd6) & Ply 43 (22. Bb2): non-capturing best_move must not report 1-pt pawn noise
+    b39, m39, _ = positions[39]
+    f39 = extract_tactical_facts(b39, m39, best_move=b39.parse_san("Nd2"))
+    assert not any("Missed free piece" in f for f in f39)
+
+    b43, m43, _ = positions[43]
+    f43 = extract_tactical_facts(b43, m43, best_move=b43.parse_san("Nb6"))
+    assert not any("Missed free piece" in f for f in f43)
+
+    # Ply 63 (32. Rg7) & Ply 65 (33. Rcc7): engine best_move Rb7 does not capture b5 -> cite (Rxb5)
+    b63, m63, _ = positions[63]
+    f63 = extract_tactical_facts(b63, m63, best_move=b63.parse_san("Rb7"))
+    assert "Missed free piece: opponent left hanging knight on b5 (Rxb5), played Rg7" in f63
+    assert not any("(Rb7)" in f for f in f63)
+
+    b65, m65, _ = positions[65]
+    f65 = extract_tactical_facts(b65, m65, best_move=b65.parse_san("Rb7"))
+    assert "Missed free piece: opponent left hanging knight on b5 (Rxb5), played Rcc7" in f65
+    assert not any("(Rb7)" in f for f in f65)
+
 
