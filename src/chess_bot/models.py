@@ -40,6 +40,9 @@ class EvaluatedMove:
     clock_seconds: Optional[float] = None
     tactical_facts: List[str] = field(default_factory=list)
     pv: List[str] = field(default_factory=list)
+    time_pressure: Optional[float] = None
+    positional_entropy: Optional[float] = None
+    time_anomaly: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -60,6 +63,9 @@ class EvaluatedMove:
             "clock_seconds": self.clock_seconds,
             "tactical_facts": list(self.tactical_facts),
             "pv": list(self.pv),
+            "time_pressure": self.time_pressure,
+            "positional_entropy": self.positional_entropy,
+            "time_anomaly": self.time_anomaly,
         }
 
     @classmethod

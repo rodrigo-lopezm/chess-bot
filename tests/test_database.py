@@ -324,3 +324,121 @@ def test_file_persistence(tmp_path: Path) -> None:
         assert game.white == "WhiteP"
         assert len(game.moves) == 1
         assert game.moves[0].move_san == "Nf3"
+
+
+def test_phase3_move_metrics_persistence(db: Database) -> None:
+    """Verify time_pressure, positional_entropy, and time_anomaly persist cleanly."""
+    move = EvaluatedMove(
+        ply=1,
+        move_san="e4",
+        move_uci="e2e4",
+        fen_before="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        fen_after="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+        score_cp=30,
+        eval_expectation=0.55,
+        classification=MoveClassification.BEST,
+        clock_seconds=175.0,
+        time_pressure=0.972,
+        positional_entropy=1.42,
+        time_anomaly="normal",
+    )
+    db.upsert_game(
+        AnalyzedGame(
+            game_id="phase3_game",
+            white="Alice",
+            black="Bob",
+            time_control="180+0",
+            moves=[move],
+        )
+    )
+
+    loaded = db.get_game("phase3_game")
+    assert loaded is not None
+    assert loaded.moves[0].time_pressure == pytest.approx(0.972)
+    assert loaded.moves[0].positional_entropy == pytest.approx(1.42)
+    assert loaded.moves[0].time_anomaly == "normal"
+
+    all_alice = db.get_all_games(player="alice")
+    assert len(all_alice) == 1
+    assert all_alice[0].game_id == "phase3_game"
+
+
+def test_idempotent_legacy_schema_migration(tmp_path: Path) -> None:
+    """Migrate a Phase 2 SQLite DB lacking Phase 3 columns and puzzle_cards without data loss."""
+    import sqlite3
+
+    legacy_db_path = tmp_path / "legacy_phase2.db"
+    conn = sqlite3.connect(legacy_db_path)
+    conn.executescript(
+        """
+        CREATE TABLE games (
+            game_id TEXT PRIMARY KEY,
+            white TEXT NOT NULL,
+            black TEXT NOT NULL,
+            date TEXT,
+            time_control TEXT,
+            eco TEXT,
+            opening_name TEXT,
+            result TEXT,
+            pgn TEXT,
+            analyzed INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE moves (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            game_id TEXT NOT NULL,
+            ply INTEGER NOT NULL,
+            move_san TEXT NOT NULL,
+            move_uci TEXT NOT NULL,
+            fen_before TEXT NOT NULL,
+            fen_after TEXT NOT NULL,
+            score_cp INTEGER,
+            score_mate INTEGER,
+            wdl_win REAL,
+            wdl_draw REAL,
+            wdl_loss REAL,
+            eval_expectation REAL,
+            best_move_san TEXT,
+            best_move_uci TEXT,
+            classification TEXT,
+            clock_seconds REAL,
+            tactical_facts TEXT NOT NULL DEFAULT '[]',
+            pv TEXT NOT NULL DEFAULT '[]',
+            FOREIGN KEY(game_id) REFERENCES games(game_id) ON DELETE CASCADE,
+            UNIQUE(game_id, ply)
+        );
+        INSERT INTO games (game_id, white, black, date, result, analyzed)
+        VALUES ('legacy_1', 'OldWhite', 'OldBlack', '2025.01.01', '1-0', 1);
+        INSERT INTO moves (game_id, ply, move_san, move_uci, fen_before, fen_after, classification)
+        VALUES ('legacy_1', 1, 'e4', 'e2e4', 'start', 'after', 'Best');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # First open runs migration
+    with Database(legacy_db_path) as migrated:
+        cols = {
+            row["name"]
+            for row in migrated._conn.execute("PRAGMA table_info(moves)").fetchall()
+        }
+        assert {"time_pressure", "positional_entropy", "time_anomaly"}.issubset(cols)
+        tables = {
+            row["name"]
+            for row in migrated._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "puzzle_cards" in tables
+
+        legacy_game = migrated.get_game("legacy_1")
+        assert legacy_game is not None
+        assert legacy_game.white == "OldWhite"
+        assert len(legacy_game.moves) == 1
+        assert legacy_game.moves[0].time_pressure is None
+        assert legacy_game.moves[0].positional_entropy is None
+        assert legacy_game.moves[0].time_anomaly is None
+
+    # Second open is idempotent and does not raise duplicate column errors
+    with Database(legacy_db_path) as reopened:
+        assert reopened.count_games() == 1
+        assert reopened.count_moves() == 1

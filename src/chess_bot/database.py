@@ -37,7 +37,7 @@ class Database:
         self._init_schema()
 
     def _init_schema(self) -> None:
-        """Create tables and indexes if they do not exist."""
+        """Create tables and indexes if they do not exist, and apply idempotent migrations."""
         with self._conn:
             self._conn.executescript(
                 """
@@ -74,6 +74,30 @@ class Database:
                     clock_seconds REAL,
                     tactical_facts TEXT NOT NULL DEFAULT '[]',
                     pv TEXT NOT NULL DEFAULT '[]',
+                    time_pressure REAL,
+                    positional_entropy REAL,
+                    time_anomaly TEXT,
+                    FOREIGN KEY(game_id) REFERENCES games(game_id) ON DELETE CASCADE,
+                    UNIQUE(game_id, ply)
+                );
+
+                CREATE TABLE IF NOT EXISTS puzzle_cards (
+                    card_id TEXT PRIMARY KEY,
+                    game_id TEXT NOT NULL,
+                    ply INTEGER NOT NULL,
+                    fen TEXT NOT NULL,
+                    played_move_uci TEXT NOT NULL,
+                    played_move_san TEXT NOT NULL,
+                    best_move_uci TEXT NOT NULL,
+                    best_move_san TEXT NOT NULL,
+                    classification TEXT,
+                    tactical_facts TEXT NOT NULL DEFAULT '[]',
+                    pv TEXT NOT NULL DEFAULT '[]',
+                    easiness_factor REAL NOT NULL DEFAULT 2.5,
+                    interval_days INTEGER NOT NULL DEFAULT 0,
+                    repetitions INTEGER NOT NULL DEFAULT 0,
+                    next_review_at TEXT NOT NULL,
+                    last_reviewed_at TEXT,
                     FOREIGN KEY(game_id) REFERENCES games(game_id) ON DELETE CASCADE,
                     UNIQUE(game_id, ply)
                 );
@@ -81,8 +105,27 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_moves_game_id ON moves(game_id);
                 CREATE INDEX IF NOT EXISTS idx_moves_classification ON moves(classification);
                 CREATE INDEX IF NOT EXISTS idx_games_analyzed ON games(analyzed);
+                CREATE INDEX IF NOT EXISTS idx_puzzle_cards_next_review ON puzzle_cards(next_review_at);
                 """
             )
+        self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        """Idempotently migrate existing SQLite schemas to include Phase 3 move columns."""
+        cursor = self._conn.execute("PRAGMA table_info(moves)")
+        existing_columns = {row["name"] for row in cursor.fetchall()}
+
+        migrations = (
+            ("time_pressure", "REAL"),
+            ("positional_entropy", "REAL"),
+            ("time_anomaly", "TEXT"),
+        )
+        with self._conn:
+            for column_name, column_type in migrations:
+                if column_name not in existing_columns:
+                    self._conn.execute(
+                        f"ALTER TABLE moves ADD COLUMN {column_name} {column_type}"
+                    )
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
@@ -153,6 +196,9 @@ class Database:
                         m.clock_seconds,
                         json.dumps(m.tactical_facts),
                         json.dumps(m.pv),
+                        m.time_pressure,
+                        m.positional_entropy,
+                        m.time_anomaly,
                     )
                     for m in game.moves
                 ]
@@ -162,8 +208,9 @@ class Database:
                         game_id, ply, move_san, move_uci, fen_before, fen_after,
                         score_cp, score_mate, wdl_win, wdl_draw, wdl_loss,
                         eval_expectation, best_move_san, best_move_uci,
-                        classification, clock_seconds, tactical_facts, pv
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        classification, clock_seconds, tactical_facts, pv,
+                        time_pressure, positional_entropy, time_anomaly
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     move_rows,
                 )
@@ -193,7 +240,8 @@ class Database:
             """
             SELECT game_id, ply, move_san, move_uci, fen_before, fen_after, score_cp, score_mate,
                    wdl_win, wdl_draw, wdl_loss, eval_expectation, best_move_san, best_move_uci,
-                   classification, clock_seconds, tactical_facts, pv
+                   classification, clock_seconds, tactical_facts, pv,
+                   time_pressure, positional_entropy, time_anomaly
             FROM moves
             WHERE game_id = ?
             ORDER BY ply ASC
@@ -218,6 +266,30 @@ class Database:
 
     fetch_game = get_game
     get_analyzed_game = get_game
+
+    def get_all_games(
+        self,
+        analyzed_only: Optional[bool] = None,
+        player: Optional[str] = None,
+    ) -> list[AnalyzedGame]:
+        """Retrieve stored games with their evaluated moves, optionally filtered."""
+        sql = "SELECT game_id FROM games WHERE 1=1"
+        params: list[Any] = []
+        if analyzed_only is not None:
+            sql += " AND analyzed = ?"
+            params.append(1 if analyzed_only else 0)
+        if player is not None:
+            sql += " AND (LOWER(white) = LOWER(?) OR LOWER(black) = LOWER(?))"
+            params.extend([player, player])
+        sql += " ORDER BY date ASC, game_id ASC"
+
+        cursor = self._conn.execute(sql, params)
+        games: list[AnalyzedGame] = []
+        for row in cursor.fetchall():
+            game = self.get_game(row["game_id"])
+            if game is not None:
+                games.append(game)
+        return games
 
     def get_unanalyzed_game_ids(self, limit: Optional[int] = None) -> list[str]:
         """Query game IDs that have not yet been analyzed (analyzed = 0).
@@ -287,7 +359,8 @@ class Database:
         sql = f"""
             SELECT game_id, ply, move_san, move_uci, fen_before, fen_after, score_cp, score_mate,
                    wdl_win, wdl_draw, wdl_loss, eval_expectation, best_move_san, best_move_uci,
-                   classification, clock_seconds, tactical_facts, pv
+                   classification, clock_seconds, tactical_facts, pv,
+                   time_pressure, positional_entropy, time_anomaly
             FROM moves
             WHERE classification IN ({placeholders})
         """
@@ -309,7 +382,7 @@ class Database:
     fetch_critical_mistakes = get_critical_mistakes
 
     def delete_game(self, game_id: str) -> bool:
-        """Delete a game and its associated moves by game_id.
+        """Delete a game and its associated moves and puzzle cards by game_id.
 
         Returns:
             True if a game was deleted, False otherwise.
@@ -336,6 +409,162 @@ class Database:
         row = cursor.fetchone()
         return int(row["count"]) if row else 0
 
+    # =========================================================================
+    # Spaced Repetition Puzzle Card Storage (Phase 4)
+    # =========================================================================
+
+    def insert_puzzle_card_if_missing(self, card: dict[str, Any]) -> bool:
+        """Insert a puzzle card only if no card exists yet for (game_id, ply).
+
+        Preserves existing SM-2 review progress on repeated syncs.
+        Returns True if a new row was inserted.
+        """
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO puzzle_cards (
+                    card_id, game_id, ply, fen, played_move_uci, played_move_san,
+                    best_move_uci, best_move_san, classification, tactical_facts, pv,
+                    easiness_factor, interval_days, repetitions, next_review_at, last_reviewed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    card["card_id"],
+                    card["game_id"],
+                    card["ply"],
+                    card["fen"],
+                    card["played_move_uci"],
+                    card["played_move_san"],
+                    card["best_move_uci"],
+                    card["best_move_san"],
+                    card.get("classification"),
+                    json.dumps(card.get("tactical_facts", [])),
+                    json.dumps(card.get("pv", [])),
+                    card["easiness_factor"],
+                    card["interval_days"],
+                    card["repetitions"],
+                    card["next_review_at"],
+                    card.get("last_reviewed_at"),
+                ),
+            )
+            return cursor.rowcount > 0
+
+    def upsert_puzzle_card(self, card: dict[str, Any]) -> None:
+        """Insert or update a puzzle card's full record including SM-2 scheduling state."""
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO puzzle_cards (
+                    card_id, game_id, ply, fen, played_move_uci, played_move_san,
+                    best_move_uci, best_move_san, classification, tactical_facts, pv,
+                    easiness_factor, interval_days, repetitions, next_review_at, last_reviewed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(card_id) DO UPDATE SET
+                    fen = excluded.fen,
+                    played_move_uci = excluded.played_move_uci,
+                    played_move_san = excluded.played_move_san,
+                    best_move_uci = excluded.best_move_uci,
+                    best_move_san = excluded.best_move_san,
+                    classification = excluded.classification,
+                    tactical_facts = excluded.tactical_facts,
+                    pv = excluded.pv,
+                    easiness_factor = excluded.easiness_factor,
+                    interval_days = excluded.interval_days,
+                    repetitions = excluded.repetitions,
+                    next_review_at = excluded.next_review_at,
+                    last_reviewed_at = excluded.last_reviewed_at
+                """,
+                (
+                    card["card_id"],
+                    card["game_id"],
+                    card["ply"],
+                    card["fen"],
+                    card["played_move_uci"],
+                    card["played_move_san"],
+                    card["best_move_uci"],
+                    card["best_move_san"],
+                    card.get("classification"),
+                    json.dumps(card.get("tactical_facts", [])),
+                    json.dumps(card.get("pv", [])),
+                    card["easiness_factor"],
+                    card["interval_days"],
+                    card["repetitions"],
+                    card["next_review_at"],
+                    card.get("last_reviewed_at"),
+                ),
+            )
+
+    def get_puzzle_card(self, card_id: str) -> Optional[dict[str, Any]]:
+        """Retrieve a single puzzle card dictionary by card_id."""
+        cursor = self._conn.execute(
+            "SELECT * FROM puzzle_cards WHERE card_id = ?",
+            (card_id,),
+        )
+        row = cursor.fetchone()
+        return self._row_to_puzzle_card(row) if row is not None else None
+
+    def get_due_puzzle_cards(
+        self,
+        as_of_iso: str,
+        limit: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch puzzle cards whose next_review_at <= as_of_iso, oldest due first."""
+        sql = """
+            SELECT * FROM puzzle_cards
+            WHERE next_review_at <= ?
+            ORDER BY next_review_at ASC, card_id ASC
+        """
+        params: list[Any] = [as_of_iso]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        cursor = self._conn.execute(sql, params)
+        return [self._row_to_puzzle_card(row) for row in cursor.fetchall()]
+
+    def list_puzzle_cards(self, limit: Optional[int] = None) -> list[dict[str, Any]]:
+        """List stored puzzle cards ordered by next_review_at ascending."""
+        sql = "SELECT * FROM puzzle_cards ORDER BY next_review_at ASC, card_id ASC"
+        params: list[Any] = []
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        cursor = self._conn.execute(sql, params)
+        return [self._row_to_puzzle_card(row) for row in cursor.fetchall()]
+
+    def count_puzzle_cards(self, due_before_iso: Optional[str] = None) -> int:
+        """Count stored puzzle cards, optionally restricted to due cards."""
+        if due_before_iso is None:
+            cursor = self._conn.execute("SELECT COUNT(*) AS count FROM puzzle_cards")
+        else:
+            cursor = self._conn.execute(
+                "SELECT COUNT(*) AS count FROM puzzle_cards WHERE next_review_at <= ?",
+                (due_before_iso,),
+            )
+        row = cursor.fetchone()
+        return int(row["count"]) if row else 0
+
+    @staticmethod
+    def _row_to_puzzle_card(row: sqlite3.Row) -> dict[str, Any]:
+        """Convert a puzzle_cards sqlite3.Row into a typed dictionary."""
+        return {
+            "card_id": row["card_id"],
+            "game_id": row["game_id"],
+            "ply": int(row["ply"]),
+            "fen": row["fen"],
+            "played_move_uci": row["played_move_uci"],
+            "played_move_san": row["played_move_san"],
+            "best_move_uci": row["best_move_uci"],
+            "best_move_san": row["best_move_san"],
+            "classification": row["classification"],
+            "tactical_facts": json.loads(row["tactical_facts"]) if row["tactical_facts"] else [],
+            "pv": json.loads(row["pv"]) if row["pv"] else [],
+            "easiness_factor": float(row["easiness_factor"]),
+            "interval_days": int(row["interval_days"]),
+            "repetitions": int(row["repetitions"]),
+            "next_review_at": row["next_review_at"],
+            "last_reviewed_at": row["last_reviewed_at"],
+        }
+
     @staticmethod
     def _row_to_evaluated_move(row: sqlite3.Row) -> EvaluatedMove:
         """Helper to convert a sqlite3.Row to an EvaluatedMove dataclass."""
@@ -345,6 +574,7 @@ class Database:
 
         tactical_facts = json.loads(row["tactical_facts"]) if row["tactical_facts"] else []
         pv = json.loads(row["pv"]) if row["pv"] else []
+        keys = row.keys()
 
         move = EvaluatedMove(
             ply=row["ply"],
@@ -364,8 +594,11 @@ class Database:
             clock_seconds=row["clock_seconds"],
             tactical_facts=tactical_facts,
             pv=pv,
+            time_pressure=row["time_pressure"] if "time_pressure" in keys else None,
+            positional_entropy=row["positional_entropy"] if "positional_entropy" in keys else None,
+            time_anomaly=row["time_anomaly"] if "time_anomaly" in keys else None,
         )
-        if "game_id" in row.keys():
+        if "game_id" in keys:
             setattr(move, "game_id", row["game_id"])
         return move
 
