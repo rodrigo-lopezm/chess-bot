@@ -34,14 +34,17 @@ uv run python -m chess_bot.cli analyze --file game.pgn --save
 # Fetch and analyze a user's most recent public Chess.com game
 uv run python -m chess_bot.cli analyze --username example_user
 
-# Include Stockfish UCI evaluations and WDL-based move classifications
-uv run python -m chess_bot.cli analyze --pgn "1. e4 e5" --engine /path/to/stockfish --depth 12 --save
+# Include Stockfish UCI evaluations (with optional MultiPV=5 for positional entropy)
+uv run python -m chess_bot.cli analyze --pgn "1. e4 e5" --engine /path/to/stockfish --depth 12 --multipv 5 --save
+
+# Re-analyze a game even if an analyzed record already exists in SQLite
+uv run python -m chess_bot.cli analyze --file game.pgn --save --force
 
 # Emit structured JSON output
 uv run python -m chess_bot.cli analyze --pgn "1. e4 e5" --json
 ```
 
-Without `--engine`, `analyze` still parses `[%clk]` timestamps, detects openings/transpositions, and extracts tactical facts, while marking the game as not engine-analyzed (`analyzed: false`).
+Without `--engine` (or `STOCKFISH_PATH`), `analyze` still parses `[%clk]` timestamps, computes time-pressure metrics when `TimeControl` is present, detects openings/transpositions, and extracts tactical facts, while marking the game as not engine-analyzed (`analyzed: false`). Set `CHESSCOM_USER` and `STOCKFISH_PATH` to provide defaults for `--username` and `--engine`.
 
 ### Detect Openings & Transpositions (`openings`)
 
@@ -65,6 +68,30 @@ uv run python -m chess_bot.cli tactics --fen "<FEN>" --color white --json
 uv run python -m chess_bot.cli tactics --fen "<FEN>" --move Nf7
 ```
 
+### Statistical User Profile (`profile`)
+
+```sh
+# Build Bayesian phase skill estimates, panic thresholds, tilt analysis, and top Elo leaks
+uv run python -m chess_bot.cli profile --player example_user
+uv run python -m chess_bot.cli profile --player example_user --top 5 --json
+```
+
+### SM-2 Spaced Repetition Trainer (`train`)
+
+```sh
+# Sync personal blunders and missed tactical refutations from SQLite into SM-2 puzzle cards
+uv run python -m chess_bot.cli train sync --player example_user
+
+# List puzzle cards currently due for review
+uv run python -m chess_bot.cli train due --limit 10
+
+# Check a candidate move (SAN or UCI) and record an SM-2 quality rating (0..5)
+uv run python -m chess_bot.cli train review --card-id "<CARD_ID>" --move Qxf7# --quality 5
+
+# Inspect deck progress and mastery stats
+uv run python -m chess_bot.cli train stats
+```
+
 ### Manage SQLite Storage (`db`)
 
 ```sh
@@ -86,7 +113,7 @@ Pass `--db /path/to/custom.db` or set `CHESS_BOT_DB_PATH` to override the defaul
 | :--- | :--- | :--- |
 | **Phase 1 (Basic)** | Chess.com public API PGN ingestion, `[%clk]` clock parsing, Stockfish UCI evaluation, WDL-based move classification | ✅ Completed |
 | **Phase 2 (Necessary)** | SQLite persistence (`data/chess_bot.db`), EPD-keyed ECO opening & transposition detection, deterministic tactical fact extraction (hanging pieces, forks, pins, allowed mates, missed blunders), integrated CLI | ✅ Completed |
-| **Phase 3 (Useful)** | Time-pressure modeling, move time anomalies, Shannon positional entropy (`multipv=5`), local FastAPI + Chessground web UI | ⏳ Pending |
-| **Phase 4 (Optimistic)** | Bayesian user profile, panic-threshold logistic regression, tilt/fatigue detection, SM-2 blunder puzzles | ⏳ Pending |
+| **Phase 3 (Useful)** | Time-pressure modeling ($P_t$), move time anomalies, Shannon positional entropy (`multipv=5`), SQLite/CLI persistence, local FastAPI + Chessground web UI | 🚧 Core Math & CLI Done (Web UI Pending) |
+| **Phase 4 (Optimistic)** | Bayesian phase skill profile, logistic panic-threshold regression, tilt/fatigue streak detection, top Elo leaks, SM-2 blunder puzzle trainer (`profile` & `train` CLI) | ✅ Completed |
 | **Phase 5 (Incredible)** | Lichess Opening Explorer comparison & GM model game retrieval by ECO + pawn structure | ⏳ Pending |
 | **Phase 6 (Magnificent)** | Grounded AI Coach explanations backed by deterministic board facts, Stockfish PV, and user profile stats | ⏳ Pending |
