@@ -429,6 +429,7 @@ def test_idempotent_legacy_schema_migration(tmp_path: Path) -> None:
             ).fetchall()
         }
         assert "puzzle_cards" in tables
+        assert "explorer_cache" in tables
 
         legacy_game = migrated.get_game("legacy_1")
         assert legacy_game is not None
@@ -442,3 +443,56 @@ def test_idempotent_legacy_schema_migration(tmp_path: Path) -> None:
     with Database(legacy_db_path) as reopened:
         assert reopened.count_games() == 1
         assert reopened.count_moves() == 1
+
+
+def test_explorer_cache_crud_and_key_isolation(db: Database) -> None:
+    """Verify explorer_cache stores JSON + fetched_at keyed by (fen, source, params_hash)."""
+    fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+    assert db.get_explorer_cache(fen, "masters", "hash_a") is None
+    assert db.count_explorer_cache() == 0
+
+    payload_v1 = {"white": 100, "draws": 80, "black": 60, "moves": []}
+    db.set_explorer_cache(
+        fen,
+        "masters",
+        "hash_a",
+        payload_v1,
+        fetched_at="2026-11-30T10:00:00+00:00",
+    )
+    assert db.count_explorer_cache() == 1
+
+    entry = db.get_explorer_cache_entry(fen, "masters", "hash_a")
+    assert entry is not None
+    assert entry["payload"] == payload_v1
+    assert entry["fetched_at"] == "2026-11-30T10:00:00+00:00"
+    assert db.get_explorer_cache(fen, "masters", "hash_a") == payload_v1
+
+    # Distinct source or params_hash are stored independently
+    payload_lichess = {"white": 500, "draws": 100, "black": 400, "moves": []}
+    db.set_explorer_cache(fen, "lichess", "hash_a", payload_lichess)
+    db.set_explorer_cache(fen, "lichess", "hash_b", {"white": 10, "draws": 5, "black": 5})
+    assert db.count_explorer_cache() == 3
+    assert db.get_explorer_cache(fen, "lichess", "hash_a") == payload_lichess
+    assert db.get_explorer_cache(fen, "lichess", "hash_b") == {"white": 10, "draws": 5, "black": 5}
+
+    # Upsert overwrites payload and fetched_at for identical key
+    payload_v2 = {"white": 200, "draws": 90, "black": 70, "moves": [{"san": "e5"}]}
+    db.set_explorer_cache(
+        fen,
+        "masters",
+        "hash_a",
+        payload_v2,
+        fetched_at="2026-11-30T12:00:00+00:00",
+    )
+    assert db.count_explorer_cache() == 3
+    updated = db.get_explorer_cache_entry(fen, "masters", "hash_a")
+    assert updated is not None
+    assert updated["payload"] == payload_v2
+    assert updated["fetched_at"] == "2026-11-30T12:00:00+00:00"
+
+    # Delete removes only the targeted entry
+    assert db.delete_explorer_cache(fen, "masters", "hash_a") is True
+    assert db.delete_explorer_cache(fen, "masters", "hash_a") is False
+    assert db.get_explorer_cache(fen, "masters", "hash_a") is None
+    assert db.count_explorer_cache() == 2
+

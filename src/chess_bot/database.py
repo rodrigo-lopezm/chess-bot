@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Mapping, Optional, Sequence, Union
 
 from chess_bot.models import AnalyzedGame, EvaluatedMove, MoveClassification
 
@@ -102,10 +103,20 @@ class Database:
                     UNIQUE(game_id, ply)
                 );
 
+                CREATE TABLE IF NOT EXISTS explorer_cache (
+                    fen TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    params_hash TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    fetched_at TEXT NOT NULL,
+                    PRIMARY KEY (fen, source, params_hash)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_moves_game_id ON moves(game_id);
                 CREATE INDEX IF NOT EXISTS idx_moves_classification ON moves(classification);
                 CREATE INDEX IF NOT EXISTS idx_games_analyzed ON games(analyzed);
                 CREATE INDEX IF NOT EXISTS idx_puzzle_cards_next_review ON puzzle_cards(next_review_at);
+                CREATE INDEX IF NOT EXISTS idx_explorer_cache_fetched_at ON explorer_cache(fetched_at);
                 """
             )
         self._migrate_schema()
@@ -540,6 +551,90 @@ class Database:
                 "SELECT COUNT(*) AS count FROM puzzle_cards WHERE next_review_at <= ?",
                 (due_before_iso,),
             )
+        row = cursor.fetchone()
+        return int(row["count"]) if row else 0
+
+    def get_explorer_cache_entry(
+        self,
+        fen: str,
+        source: str,
+        params_hash: str,
+    ) -> Optional[dict[str, Any]]:
+        """Retrieve a cached Opening Explorer entry including payload and fetched_at."""
+        cursor = self._conn.execute(
+            """
+            SELECT fen, source, params_hash, payload_json, fetched_at
+            FROM explorer_cache
+            WHERE fen = ? AND source = ? AND params_hash = ?
+            """,
+            (fen, source, params_hash),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        return {
+            "fen": row["fen"],
+            "source": row["source"],
+            "params_hash": row["params_hash"],
+            "payload": json.loads(row["payload_json"]),
+            "fetched_at": row["fetched_at"],
+        }
+
+    def get_explorer_cache(
+        self,
+        fen: str,
+        source: str,
+        params_hash: str,
+    ) -> Optional[dict[str, Any]]:
+        """Retrieve a cached Opening Explorer JSON payload dict if present."""
+        entry = self.get_explorer_cache_entry(fen, source, params_hash)
+        if entry is None:
+            return None
+        payload = entry["payload"]
+        return payload if isinstance(payload, dict) else None
+
+    def set_explorer_cache(
+        self,
+        fen: str,
+        source: str,
+        params_hash: str,
+        payload: Mapping[str, Any],
+        fetched_at: Optional[str] = None,
+    ) -> None:
+        """Idempotently store an Opening Explorer JSON payload keyed by (fen, source, params_hash)."""
+        timestamp = fetched_at or datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO explorer_cache (fen, source, params_hash, payload_json, fetched_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(fen, source, params_hash) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    fetched_at = excluded.fetched_at
+                """,
+                (fen, source, params_hash, json.dumps(dict(payload)), timestamp),
+            )
+
+    def delete_explorer_cache(
+        self,
+        fen: str,
+        source: str,
+        params_hash: str,
+    ) -> bool:
+        """Delete a single cached Opening Explorer entry. Returns True if a row was removed."""
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                DELETE FROM explorer_cache
+                WHERE fen = ? AND source = ? AND params_hash = ?
+                """,
+                (fen, source, params_hash),
+            )
+            return cursor.rowcount > 0
+
+    def count_explorer_cache(self) -> int:
+        """Return total number of cached Opening Explorer entries."""
+        cursor = self._conn.execute("SELECT COUNT(*) AS count FROM explorer_cache")
         row = cursor.fetchone()
         return int(row["count"]) if row else 0
 
