@@ -23,14 +23,24 @@ import httpx
 from chess_bot.database import Database, DEFAULT_DB_PATH
 from chess_bot.engine import StockfishEvaluator
 from chess_bot.ingestion import ChessComClient, parse_clock
+from chess_bot.metrics import (
+    TimeClass,
+    TimeControl,
+    compute_move_metrics,
+    compute_move_time,
+    parse_time_control,
+    shannon_positional_entropy,
+)
 from chess_bot.models import AnalyzedGame, EvaluatedMove
 from chess_bot.openings import OpeningBook, detect_opening
+from chess_bot.profile import GamePhase, build_user_profile
 from chess_bot.tactics import (
     extract_tactical_facts,
     get_hanging_pieces,
     get_forks,
     get_pins,
 )
+from chess_bot.trainer import SpacedRepetitionTrainer, check_solution
 
 
 def _get_db(db_path: Optional[str] = None) -> Database:
@@ -517,13 +527,28 @@ def _evaluate_game_moves(
     parsed_game: chess.pgn.Game,
     evaluator: StockfishEvaluator | None,
 ) -> tuple[list[EvaluatedMove], list[tuple[int, str, list[str]]]]:
-    """Build per-move engine and tactical results for a parsed PGN."""
+    """Build per-move engine, tactical, and Phase 3 metric results for a parsed PGN."""
     board = parsed_game.board()
     evaluated_moves: list[EvaluatedMove] = []
     tactical_summary: list[tuple[int, str, list[str]]] = []
 
+    parsed_tc: TimeControl | None = None
+    raw_tc = parsed_game.headers.get("TimeControl")
+    if raw_tc:
+        try:
+            parsed_tc = parse_time_control(raw_tc)
+        except ValueError:
+            parsed_tc = None
+
+    prev_clocks: dict[chess.Color, float] = (
+        {chess.WHITE: parsed_tc.base_seconds, chess.BLACK: parsed_tc.base_seconds}
+        if parsed_tc is not None
+        else {}
+    )
+
     for ply, node in enumerate(parsed_game.mainline(), start=1):
         move = node.move
+        mover = board.turn
         fen_before = board.fen()
         san = board.san(move)
         engine_result = evaluator.evaluate_move(board, move) if evaluator is not None else None
@@ -547,6 +572,40 @@ def _evaluate_game_moves(
             score_mate_after=engine_result.score_mate if engine_result else None,
             pv=engine_result.pv if engine_result else None,
         )
+
+        clock_sec = parse_clock(node.comment)
+        multipv_exps = engine_result.multipv_expectations if engine_result else []
+
+        time_pressure: float | None = None
+        positional_entropy: float | None = None
+        time_anomaly: str | None = None
+
+        if parsed_tc is not None and clock_sec is not None:
+            prev_clock = prev_clocks.get(mover)
+            move_time = (
+                compute_move_time(prev_clock, clock_sec, parsed_tc.increment_seconds)
+                if prev_clock is not None
+                else None
+            )
+            prev_clocks[mover] = clock_sec
+            move_metrics = compute_move_metrics(
+                remaining_seconds=clock_sec,
+                initial_seconds=parsed_tc.base_seconds,
+                increment_seconds=parsed_tc.increment_seconds,
+                multipv_expectations=multipv_exps,
+                move_time_seconds=move_time,
+                time_class=parsed_tc.time_class,
+            )
+            time_pressure = move_metrics.time_pressure_index
+            positional_entropy = move_metrics.positional_entropy if multipv_exps else None
+            time_anomaly = (
+                move_metrics.time_anomaly.value
+                if move_metrics.time_anomaly is not None
+                else None
+            )
+        elif multipv_exps:
+            positional_entropy = shannon_positional_entropy(multipv_exps)
+
         board.push(move)
 
         evaluated_moves.append(
@@ -565,14 +624,223 @@ def _evaluate_game_moves(
                 best_move_san=engine_result.best_move_san if engine_result else None,
                 best_move_uci=engine_result.best_move_uci if engine_result else None,
                 classification=engine_result.classification if engine_result else None,
-                clock_seconds=parse_clock(node.comment),
+                clock_seconds=clock_sec,
                 tactical_facts=facts,
                 pv=engine_result.pv if engine_result else [],
+                time_pressure=time_pressure,
+                positional_entropy=positional_entropy,
+                time_anomaly=time_anomaly,
             )
         )
         if facts:
             tactical_summary.append((ply, san, facts))
     return evaluated_moves, tactical_summary
+
+
+# ============================================================================
+# Subcommand: profile
+# ============================================================================
+
+def handle_profile(args: argparse.Namespace) -> int:
+    """Compute and display a Phase 4 statistical user profile from SQLite games."""
+    player = (args.player or os.environ.get("CHESSCOM_USER") or "").strip() or None
+    top_n = args.top if args.top and args.top > 0 else 5
+
+    with _get_db(args.db) as db:
+        games = db.get_all_games(player=player)
+
+    user_profile = build_user_profile(games, player=player, top_n=top_n)
+
+    if args.json:
+        print(json.dumps(user_profile.to_dict(), indent=2))
+        return 0
+
+    label = player or "All Players"
+    print(f"=== Statistical User Profile: {label} ===")
+    print(f"Games Analyzed: {user_profile.games_analyzed}")
+
+    print("\nBayesian Phase Skill (Posterior Mean & 95% CI):")
+    any_skill = False
+    for tc in TimeClass:
+        phase_map = user_profile.phase_skills[tc]
+        populated = [p for p in GamePhase if phase_map[p].sample_size > 0]
+        if not populated:
+            continue
+        any_skill = True
+        print(f"  [{tc.value}]")
+        for phase in populated:
+            est = phase_map[phase]
+            print(
+                f"    {phase.value:<11} {est.posterior_mean:.3f} "
+                f"(95% CI [{est.ci_lower:.3f}, {est.ci_upper:.3f}], n={est.sample_size})"
+            )
+    if not any_skill:
+        print("  (No time-classed evaluated moves yet)")
+
+    print("\nLogistic Panic Thresholds (P(Blunder) > 20%):")
+    for tc in TimeClass:
+        reg = user_profile.panic_thresholds[tc]
+        if reg.panic_threshold_seconds is not None:
+            print(
+                f"  {tc.value:<7} < {reg.panic_threshold_seconds:5.1f}s "
+                f"(n={reg.sample_size}, blunders={reg.blunder_count})"
+            )
+        else:
+            print(f"  {tc.value:<7} N/A (n={reg.sample_size}, blunders={reg.blunder_count})")
+
+    tilt = user_profile.tilt
+    print("\nTilt & Fatigue:")
+    print(f"  Tilting Flag:         {'Yes' if tilt.is_tilting else 'No'}")
+    print(f"  Tilt Streaks:         {len(tilt.tilt_streaks)}")
+    if tilt.after_loss_win_rate is not None:
+        print(
+            f"  After Loss (n={tilt.after_loss_games}):    "
+            f"WR={tilt.after_loss_win_rate:.1%}, "
+            f"BR={tilt.after_loss_blunder_rate:.1%}" if tilt.after_loss_blunder_rate is not None
+            else f"  After Loss (n={tilt.after_loss_games}):    WR={tilt.after_loss_win_rate:.1%}"
+        )
+    if tilt.after_win_win_rate is not None:
+        print(
+            f"  After Win  (n={tilt.after_win_games}):    "
+            f"WR={tilt.after_win_win_rate:.1%}, "
+            f"BR={tilt.after_win_blunder_rate:.1%}" if tilt.after_win_blunder_rate is not None
+            else f"  After Win  (n={tilt.after_win_games}):    WR={tilt.after_win_win_rate:.1%}"
+        )
+
+    print("\nTop Opening Elo Leaks (sum delta_E):")
+    if user_profile.top_opening_leaks:
+        for leak in user_profile.top_opening_leaks:
+            print(
+                f"  - {leak.eco} ({leak.opening_name}): "
+                f"lost {leak.total_eval_loss:.2f} over {leak.games} game(s)"
+            )
+    else:
+        print("  - None")
+
+    print("\nTop Tactical Motif Leaks (sum delta_E):")
+    if user_profile.top_tactical_leaks:
+        for leak in user_profile.top_tactical_leaks:
+            print(
+                f"  - {leak.motif}: lost {leak.total_eval_loss:.2f} "
+                f"across {leak.occurrences} occurrence(s)"
+            )
+    else:
+        print("  - None")
+
+    print("\nStudy Recommendations:")
+    if user_profile.study_recommendations:
+        for rec in user_profile.study_recommendations:
+            print(f"  * {rec}")
+    else:
+        print("  * Analyze more games to generate personalized study recommendations.")
+
+    return 0
+
+
+# ============================================================================
+# Subcommand: train
+# ============================================================================
+
+def handle_train(args: argparse.Namespace) -> int:
+    """Manage and review SM-2 spaced repetition blunder puzzles in SQLite."""
+    action = args.train_action
+    with _get_db(args.db) as db:
+        trainer = SpacedRepetitionTrainer(db)
+
+        if action == "sync":
+            player = (args.player or os.environ.get("CHESSCOM_USER") or "").strip() or None
+            added = trainer.sync_from_database(
+                player=player,
+                include_mistakes=bool(args.include_mistakes),
+            )
+            stats = trainer.get_stats()
+            payload = {
+                "added_cards": added,
+                "total_cards": stats.total_cards,
+                "due_cards": stats.due_cards,
+            }
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print("=== Puzzle Deck Sync ===")
+                print(f"Added Cards: {added}")
+                print(f"Total Cards: {stats.total_cards}")
+                print(f"Due Cards:   {stats.due_cards}")
+            return 0
+
+        if action == "due":
+            limit = args.limit if args.limit and args.limit > 0 else 10
+            due_cards = trainer.get_due_cards(limit=limit)
+            if args.json:
+                print(json.dumps([card.to_dict() for card in due_cards], indent=2))
+            else:
+                print(f"=== Due Puzzle Cards ({len(due_cards)}) ===")
+                if not due_cards:
+                    print("  No puzzle cards currently due.")
+                for card in due_cards:
+                    facts_str = f" | {'; '.join(card.tactical_facts)}" if card.tactical_facts else ""
+                    print(
+                        f"  [{card.card_id}] Played {card.played_move_san} "
+                        f"(EF={card.easiness_factor:.2f}, rep={card.repetitions}){facts_str}"
+                    )
+                    print(f"    FEN: {card.fen}")
+            return 0
+
+        if action == "review":
+            if not args.card_id:
+                sys.stderr.write("Error: --card-id is required for 'train review'.\n")
+                return 1
+            if args.quality is None:
+                sys.stderr.write("Error: --quality (0..5) is required for 'train review'.\n")
+                return 1
+
+            existing = trainer.get_card(args.card_id)
+            if existing is None:
+                sys.stderr.write(f"Error: puzzle card '{args.card_id}' not found.\n")
+                return 1
+
+            solution_correct: bool | None = None
+            if args.move:
+                solution_correct = check_solution(existing, args.move)
+
+            try:
+                updated = trainer.review_card(args.card_id, args.quality)
+            except ValueError as exc:
+                sys.stderr.write(f"Error: {exc}\n")
+                return 1
+
+            if args.json:
+                out = updated.to_dict()
+                if solution_correct is not None:
+                    out["solution_correct"] = solution_correct
+                print(json.dumps(out, indent=2))
+            else:
+                print(f"=== Reviewed Card: {updated.card_id} ===")
+                if solution_correct is not None:
+                    verdict = "Correct!" if solution_correct else f"Incorrect (best was {updated.best_move_san})"
+                    print(f"Attempt:          {args.move} -> {verdict}")
+                print(f"Best Move:        {updated.best_move_san} ({updated.best_move_uci})")
+                print(f"Easiness Factor:  {updated.easiness_factor:.2f}")
+                print(f"Interval (days):  {updated.interval_days}")
+                print(f"Repetitions:      {updated.repetitions}")
+                print(f"Next Review At:   {updated.to_dict()['next_review_at']}")
+            return 0
+
+        if action == "stats":
+            stats = trainer.get_stats()
+            if args.json:
+                print(json.dumps(stats.to_dict(), indent=2))
+            else:
+                print("=== Spaced Repetition Deck Stats ===")
+                print(f"Total Cards:     {stats.total_cards}")
+                print(f"Due Cards:       {stats.due_cards}")
+                print(f"Mastered Cards:  {stats.mastered_cards}")
+                avg_ef = f"{stats.avg_easiness_factor:.2f}" if stats.avg_easiness_factor is not None else "N/A"
+                print(f"Avg Easiness:    {avg_ef}")
+            return 0
+
+        sys.stderr.write(f"Error: unknown train action '{action}'.\n")
+        return 1
 
 
 # ============================================================================
@@ -642,6 +910,45 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_analyze.add_argument("--json", action="store_true", help="Output result as JSON")
 
+    # Subcommand: profile
+    p_profile = subparsers.add_parser("profile", help="Build statistical user profile from SQLite games")
+    p_profile.add_argument(
+        "--player",
+        "--username",
+        dest="player",
+        type=str,
+        help="Target player username (default: $CHESSCOM_USER or all players)",
+    )
+    p_profile.add_argument("--db", type=str, help="Path to SQLite database file")
+    p_profile.add_argument("--top", type=int, default=5, help="Top N opening/tactical leaks to show (default: 5)")
+    p_profile.add_argument("--json", action="store_true", help="Output result as JSON")
+
+    # Subcommand: train
+    p_train = subparsers.add_parser("train", help="SM-2 spaced repetition trainer over personal blunders")
+    p_train.add_argument(
+        "train_action",
+        choices=["sync", "due", "review", "stats"],
+        help="Trainer action: sync cards, list due cards, review a card, or view deck stats",
+    )
+    p_train.add_argument("--db", type=str, help="Path to SQLite database file")
+    p_train.add_argument(
+        "--player",
+        "--username",
+        dest="player",
+        type=str,
+        help="Filter personal blunders for player username during sync (default: $CHESSCOM_USER)",
+    )
+    p_train.add_argument(
+        "--include-mistakes",
+        action="store_true",
+        help="Include Mistakes in addition to Blunders and missed refutations during sync",
+    )
+    p_train.add_argument("--card-id", type=str, help="Puzzle card ID for 'train review'")
+    p_train.add_argument("--quality", type=int, help="SM-2 recall quality rating 0..5 for 'train review'")
+    p_train.add_argument("--move", type=str, help="Optional candidate solution move (UCI or SAN) to check")
+    p_train.add_argument("--limit", type=int, default=10, help="Maximum due cards to list (default: 10)")
+    p_train.add_argument("--json", action="store_true", help="Output result as JSON")
+
     return parser
 
 
@@ -662,6 +969,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return handle_db(args)
     elif args.command == "analyze":
         return handle_analyze(args)
+    elif args.command == "profile":
+        return handle_profile(args)
+    elif args.command == "train":
+        return handle_train(args)
     else:
         parser.print_help()
         return 1

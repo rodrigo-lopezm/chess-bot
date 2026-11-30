@@ -501,3 +501,158 @@ def test_analyze_skips_already_analyzed_game_unless_forced(
     assert ret3 == 0
     assert engine_runs == 2
     assert "skipped" not in out3
+
+
+def test_analyze_persists_phase3_metrics_to_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Compute and persist time_pressure, positional_entropy, and time_anomaly during analyze."""
+    db_file = tmp_path / "phase3_cli.db"
+    pgn = """[White "Alice"]
+[Black "Bob"]
+[TimeControl "180+0"]
+[Result "1-0"]
+
+1. e4 {[%clk 0:02:59.5]} e5 {[%clk 0:02:50.0]} 1-0"""
+
+    class MultiPVEvaluator:
+        def __init__(self, engine_path: str, depth: int, multipv: int = 1) -> None:
+            self.multipv = multipv
+
+        def __enter__(self) -> MultiPVEvaluator:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def evaluate_move(self, board: object, move: object) -> MoveEvaluation:
+            return MoveEvaluation(
+                score_cp=20,
+                score_mate=None,
+                wdl_win=0.4,
+                wdl_draw=0.5,
+                wdl_loss=0.1,
+                eval_expectation=0.65,
+                best_move_san="e4",
+                best_move_uci="e2e4",
+                classification=MoveClassification.BEST,
+                pv=["e5"],
+                multipv_expectations=[0.50, 0.50, 0.50, 0.50, 0.50],
+            )
+
+    monkeypatch.setattr("chess_bot.cli.StockfishEvaluator", MultiPVEvaluator)
+    ret = main([
+        "analyze", "--pgn", pgn, "--game-id", "p3_game",
+        "--engine", "mock-sf", "--multipv", "5", "--save", "--db", str(db_file), "--json",
+    ])
+    out = json.loads(capsys.readouterr().out)
+    assert ret == 0
+    assert out["moves"][0]["time_pressure"] == pytest.approx(179.5 / 180.0)
+    assert out["moves"][0]["positional_entropy"] == pytest.approx(1.6094379, rel=1e-4)
+    # 0.5s move in blitz on max-entropy position => impulsive
+    assert out["moves"][0]["time_anomaly"] == "impulsive"
+
+    with Database(db_file) as db:
+        saved = db.get_game("p3_game")
+        assert saved is not None
+        assert saved.moves[0].time_pressure == pytest.approx(179.5 / 180.0)
+        assert saved.moves[0].positional_entropy == pytest.approx(1.6094379, rel=1e-4)
+        assert saved.moves[0].time_anomaly == "impulsive"
+
+
+def test_cli_profile_and_train_subcommands(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise profile and train (sync/due/review/stats) end-to-end against SQLite."""
+    db_file = tmp_path / "phase4.db"
+    fen_mate = "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 4 4"
+
+    with Database(db_file) as db:
+        db.upsert_game(
+            AnalyzedGame(
+                game_id="p4_game_1",
+                white="Alice",
+                black="Bob",
+                date="2026-11-30T12:00:00Z",
+                time_control="180+0",
+                eco="C50",
+                opening_name="Italian Game",
+                result="0-1",
+                moves=[
+                    EvaluatedMove(
+                        ply=1,
+                        move_san="e4",
+                        move_uci="e2e4",
+                        fen_before="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                        fen_after="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+                        eval_expectation=0.52,
+                        best_move_san="e4",
+                        best_move_uci="e2e4",
+                        classification=MoveClassification.BEST,
+                        clock_seconds=175.0,
+                    ),
+                    EvaluatedMove(
+                        ply=7,
+                        move_san="a3",
+                        move_uci="a2a3",
+                        fen_before=fen_mate,
+                        fen_after=fen_mate,
+                        eval_expectation=0.10,
+                        best_move_san="Qxf7#",
+                        best_move_uci="f3f7",
+                        classification=MoveClassification.BLUNDER,
+                        clock_seconds=9.0,
+                        tactical_facts=["Missed checkmate: could have played Qxf7# instead of a3"],
+                    ),
+                ],
+            )
+        )
+
+    # 1. Profile JSON & text
+    ret_prof = main(["profile", "--player", "Alice", "--db", str(db_file), "--json"])
+    prof_data = json.loads(capsys.readouterr().out)
+    assert ret_prof == 0
+    assert prof_data["player"] == "Alice"
+    assert prof_data["games_analyzed"] == 1
+    assert prof_data["top_opening_leaks"][0]["eco"] == "C50"
+    assert prof_data["top_tactical_leaks"][0]["motif"] == "Missed Checkmate"
+
+    ret_prof_txt = main(["profile", "--player", "Alice", "--db", str(db_file)])
+    prof_txt = capsys.readouterr().out
+    assert ret_prof_txt == 0
+    assert "Statistical User Profile: Alice" in prof_txt
+    assert "Bayesian Phase Skill" in prof_txt
+
+    # 2. Train sync -> due -> review -> stats
+    ret_sync = main(["train", "sync", "--player", "Alice", "--db", str(db_file), "--json"])
+    sync_data = json.loads(capsys.readouterr().out)
+    assert ret_sync == 0
+    assert sync_data["added_cards"] == 1
+    assert sync_data["due_cards"] == 1
+
+    ret_due = main(["train", "due", "--db", str(db_file), "--json"])
+    due_cards = json.loads(capsys.readouterr().out)
+    assert ret_due == 0
+    assert len(due_cards) == 1
+    card_id = due_cards[0]["card_id"]
+    assert card_id == "p4_game_1:ply:7"
+
+    ret_rev = main([
+        "train", "review", "--card-id", card_id,
+        "--move", "Qxf7#", "--quality", "5", "--db", str(db_file), "--json",
+    ])
+    rev_data = json.loads(capsys.readouterr().out)
+    assert ret_rev == 0
+    assert rev_data["solution_correct"] is True
+    assert rev_data["repetitions"] == 1
+    assert rev_data["interval_days"] == 1
+    assert rev_data["easiness_factor"] == pytest.approx(2.6)
+
+    ret_stats = main(["train", "stats", "--db", str(db_file), "--json"])
+    stats_data = json.loads(capsys.readouterr().out)
+    assert ret_stats == 0
+    assert stats_data["total_cards"] == 1
+    assert stats_data["due_cards"] == 0
