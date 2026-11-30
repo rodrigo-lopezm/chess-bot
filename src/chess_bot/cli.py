@@ -413,17 +413,33 @@ def _move_color(move: EvaluatedMove) -> chess.Color:
         return chess.WHITE if move.ply % 2 == 1 else chess.BLACK
 
 
-def _format_move_label(move: EvaluatedMove) -> str:
-    """Format a move with fullmove number and side dots (e.g. ``3. d4`` or ``59... Qb1``)."""
+def _format_move_label(
+    move: EvaluatedMove,
+    user_color: Optional[chess.Color] = None,
+) -> str:
+    """Format a move with player attribution prefix and standard move notation.
+
+    Uses ``[YOU · W]`` / ``[YOU · B]`` for ``user_color`` and ``[OPP · W]`` /
+    ``[OPP · B]`` for the opponent, or ``[White]`` / ``[Black]`` when no target
+    player is specified (e.g. ``[YOU · W] 3. d4``, ``[OPP · B] 3... exd4``).
+    """
     try:
         board = chess.Board(move.fen_before)
         fullmove = board.fullmove_number
-        is_white = board.turn == chess.WHITE
+        mover_color = board.turn
     except ValueError:
         fullmove = (move.ply + 1) // 2
-        is_white = move.ply % 2 == 1
+        mover_color = chess.WHITE if move.ply % 2 == 1 else chess.BLACK
+
+    is_white = mover_color == chess.WHITE
     sep = "." if is_white else "..."
-    return f"{fullmove}{sep} {move.move_san}"
+    if user_color is not None:
+        role = "YOU" if mover_color == user_color else "OPP"
+        side = "W" if is_white else "B"
+        prefix = f"[{role} · {side}]"
+    else:
+        prefix = "[White]" if is_white else "[Black]"
+    return f"{prefix} {fullmove}{sep} {move.move_san}"
 
 
 def _is_before_out_of_book(ply: int, opening_match: object) -> bool:
@@ -558,7 +574,7 @@ def _print_analyzed_game(
 
     if highlights:
         for move, win_prob_loss in highlights:
-            move_label = _format_move_label(move)
+            move_label = _format_move_label(move, user_color=user_color)
             cls_part = f" [{move.classification.value}]" if move.classification else ""
             loss_part = (
                 f" (win_prob_loss={win_prob_loss:.2f})"
@@ -571,11 +587,11 @@ def _print_analyzed_game(
                 else ""
             )
             if move.tactical_facts:
-                print(f"  Ply {move.ply:2d} ({move_label}){cls_part}{loss_part}{best_part}:")
+                print(f"  {move_label}{cls_part}{loss_part}{best_part}:")
                 for fact in move.tactical_facts:
                     print(f"    * {fact}")
             else:
-                print(f"  Ply {move.ply:2d} ({move_label}){cls_part}{loss_part}{best_part}")
+                print(f"  {move_label}{cls_part}{loss_part}{best_part}")
     else:
         print("  None detected.")
 

@@ -974,15 +974,16 @@ def test_analyze_reference_pgn_default_filtering_vs_verbose(
     out_default = capsys.readouterr().out
     assert ret_default == 0
     assert "for A_french_man [White]" in out_default
+    assert "\n  Ply " not in out_default
 
     # Meaningful White moves (Great Move / Inaccuracy / Mistake / Blunder) at/after out_of_book_ply=5
-    assert "Ply  5 (3. d4) [Great Move]" in out_default
-    assert "Ply  9 (5. Bb5) [Mistake]" in out_default
-    assert "Ply 11 (6. Bc4) [Blunder]" in out_default
-    assert "Ply 13 (7. Qd3) [Blunder]" in out_default
-    assert "Ply 17 (9. Nf5) [Inaccuracy]" in out_default
-    assert "Ply 19 (10. Qxe7+) [Blunder]" in out_default
-    assert "Ply 65 (33. Rcc7) [Blunder]" in out_default
+    assert "  [YOU · W] 3. d4 [Great Move]" in out_default
+    assert "  [YOU · W] 5. Bb5 [Mistake]" in out_default
+    assert "  [YOU · W] 6. Bc4 [Blunder]" in out_default
+    assert "  [YOU · W] 7. Qd3 [Blunder]" in out_default
+    assert "  [YOU · W] 9. Nf5 [Inaccuracy]" in out_default
+    assert "  [YOU · W] 10. Qxe7+ [Blunder]" in out_default
+    assert "  [YOU · W] 33. Rcc7 [Blunder]" in out_default
     # Accurate capture SANs (never non-capturing best_move SANs)
     assert "Missed free piece: opponent left hanging pawn on g7 (Nxg7+), played Qxe7+" in out_default
     assert "pawn on c4 (Nxg7+)" not in out_default
@@ -990,21 +991,22 @@ def test_analyze_reference_pgn_default_filtering_vs_verbose(
     assert "knight on b5 (Rb7)" not in out_default
 
     # Low-impact opening moves (< out_of_book_ply=5) and non-meaningful Good/Excellent/Best moves are suppressed
-    assert "Ply  1 (1. e4)" not in out_default
-    assert "Ply  3 (2. Nf3)" not in out_default
-    assert "Ply  4 (2... Nf6)" not in out_default
-    assert "Ply  7 (4. Nxd4)" not in out_default
-    assert "Ply 67 (34. Rxg5)" not in out_default
+    assert "1. e4" not in out_default
+    assert "2. Nf3" not in out_default
+    assert "2... Nf6" not in out_default
+    assert "4. Nxd4" not in out_default
+    assert "34. Rxg5" not in out_default
 
     # Opponent (Black) moves and zero-impact Best moves are suppressed
-    assert "Ply 14 (7... Nc5)" not in out_default
-    assert "Ply 18 (9... bxc4)" not in out_default
-    assert "Ply 21 (11. Nxe7)" not in out_default
-    assert "Ply 117 (59. Ka5)" not in out_default
-    assert "Ply 118 (59... Qb1)" not in out_default
+    assert "[OPP · B]" not in out_default
+    assert "7... Nc5" not in out_default
+    assert "9... bxc4" not in out_default
+    assert "11. Nxe7" not in out_default
+    assert "59. Ka5" not in out_default
+    assert "59... Qb1" not in out_default
     assert "undefended" not in out_default.lower()
 
-    # 2. Both --verbose and --all-plies show full both-sides highlights with accurate ply SANs & mate attribution
+    # 2. Both --verbose and --all-plies show full both-sides highlights with [YOU · W] / [OPP · B] prefixes
     for flag in ("--verbose", "--all-plies"):
         ret_verbose = main([
             "analyze",
@@ -1016,22 +1018,23 @@ def test_analyze_reference_pgn_default_filtering_vs_verbose(
         out_verbose = capsys.readouterr().out
         assert ret_verbose == 0
         assert "verbose/all-plies" in out_verbose
-        assert "Ply  3 (2. Nf3)" in out_verbose
-        assert "Ply  4 (2... Nf6)" in out_verbose
-        assert "Ply 14 (7... Nc5)" in out_verbose
+        assert "\n  Ply " not in out_verbose
+        assert "  [YOU · W] 2. Nf3" in out_verbose
+        assert "  [OPP · B] 2... Nf6" in out_verbose
+        assert "  [OPP · B] 7... Nc5" in out_verbose
         assert "Missed free piece: opponent left hanging bishop on c4 (bxc4), played Nc5" in out_verbose
         assert "bishop on c4 (Qh4)" not in out_verbose
-        assert "Ply 18 (9... bxc4)" in out_verbose
-        assert "Ply 117 (59. Ka5)" in out_verbose
+        assert "  [OPP · B] 9... bxc4" in out_verbose
+        assert "  [YOU · W] 59. Ka5" in out_verbose
         assert "Allowed mate in 1: Black can deliver checkmate with Qa3#" in out_verbose
-        assert "Ply 118 (59... Qb1)" in out_verbose
+        assert "  [OPP · B] 59... Qb1" in out_verbose
         assert "Missed checkmate: Black could have played Qa3# instead of Qb1" in out_verbose
-        assert "Ply 119 (60. Ka6)" in out_verbose
+        assert "  [YOU · W] 60. Ka6" in out_verbose
         assert "Allowed mate in 1: Black can deliver checkmate with Ra4#" in out_verbose
         assert "Captured hanging queen on e7" not in out_verbose
         assert "undefended" not in out_verbose.lower()
 
-    # 3. CHESSCOM_USER targeting Black (Itz_Dko) filters default highlights to Black's meaningful moves
+    # 3. CHESSCOM_USER targeting Black (Itz_Dko) uses [YOU · B] (and [OPP · W] in --verbose)
     monkeypatch.setenv("CHESSCOM_USER", "Itz_Dko")
     ret_black = main([
         "analyze",
@@ -1041,9 +1044,75 @@ def test_analyze_reference_pgn_default_filtering_vs_verbose(
     out_black = capsys.readouterr().out
     assert ret_black == 0
     assert "for Itz_Dko [Black]" in out_black
-    assert "Ply 14 (7... Nc5)" in out_black
-    assert "Ply 18 (9... bxc4)" in out_black
-    assert "Ply 13 (7. Qd3)" not in out_black
-    assert "Ply  4 (2... Nf6)" not in out_black
+    assert "  [YOU · B] 7... Nc5" in out_black
+    assert "  [YOU · B] 9... bxc4" in out_black
+    assert "[OPP · W]" not in out_black
+    assert "7. Qd3" not in out_black
+    assert "2... Nf6" not in out_black
+
+    ret_black_verbose = main([
+        "analyze",
+        "--pgn", REFERENCE_PGN,
+        "--engine", "mock-sf",
+        "--verbose",
+    ])
+    out_black_verbose = capsys.readouterr().out
+    assert ret_black_verbose == 0
+    assert "  [OPP · W] 7. Qd3" in out_black_verbose
+    assert "  [YOU · B] 59... Qb1" in out_black_verbose
+
+    # 4. Anonymous mode (no --player, --username, or CHESSCOM_USER) uses [White] / [Black]
+    monkeypatch.delenv("CHESSCOM_USER", raising=False)
+    ret_anon = main([
+        "analyze",
+        "--pgn", REFERENCE_PGN,
+        "--engine", "mock-sf",
+    ])
+    out_anon = capsys.readouterr().out
+    assert ret_anon == 0
+    assert "\n  Ply " not in out_anon
+    assert "[YOU ·" not in out_anon
+    assert "[OPP ·" not in out_anon
+    assert "  [White] 3. d4 [Great Move]" in out_anon
+    assert "  [Black] 3... exd4 [Great Move]" in out_anon
+    assert "  [Black] 7... Nc5 [Mistake]" in out_anon
+
+
+def test_format_move_label_player_attribution() -> None:
+    """Verify _format_move_label across target-user, opponent, anonymous, and fallback FEN cases."""
+    import chess
+    from chess_bot.cli import _format_move_label
+
+    white_move = EvaluatedMove(
+        ply=5,
+        move_san="d4",
+        move_uci="d2d4",
+        fen_before="rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
+        fen_after="rnbqkb1r/pppp1ppp/5n2/4p3/3PP3/5N2/PPP2PPP/RNBQKB1R b KQkq - 0 3",
+    )
+    black_move = EvaluatedMove(
+        ply=6,
+        move_san="exd4",
+        move_uci="e5d4",
+        fen_before="rnbqkb1r/pppp1ppp/5n2/4p3/3PP3/5N2/PPP2PPP/RNBQKB1R b KQkq - 0 3",
+        fen_after="rnbqkb1r/pppp1ppp/5n2/8/3pP3/5N2/PPP2PPP/RNBQKB1R w KQkq - 0 4",
+    )
+    fallback_move = EvaluatedMove(
+        ply=6,
+        move_san="exd4",
+        move_uci="e5d4",
+        fen_before="not-a-valid-fen",
+        fen_after="not-a-valid-fen",
+    )
+
+    assert _format_move_label(white_move, user_color=chess.WHITE) == "[YOU · W] 3. d4"
+    assert _format_move_label(black_move, user_color=chess.WHITE) == "[OPP · B] 3... exd4"
+    assert _format_move_label(white_move, user_color=chess.BLACK) == "[OPP · W] 3. d4"
+    assert _format_move_label(black_move, user_color=chess.BLACK) == "[YOU · B] 3... exd4"
+    assert _format_move_label(white_move, user_color=None) == "[White] 3. d4"
+    assert _format_move_label(black_move, user_color=None) == "[Black] 3... exd4"
+    assert _format_move_label(fallback_move, user_color=chess.WHITE) == "[OPP · B] 3... exd4"
+    assert _format_move_label(fallback_move, user_color=None) == "[Black] 3... exd4"
+
 
 
