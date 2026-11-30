@@ -1427,6 +1427,93 @@ body {
   margin-top: 4px;
 }
 
+/* Stored Games Filter Bar */
+.games-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.games-filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 7px 8px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.games-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.outcome-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.filter-pill {
+  appearance: none;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.filter-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.filter-pill.active {
+  background: rgba(129, 182, 76, 0.22);
+  border-color: rgba(129, 182, 76, 0.65);
+  color: #c9ef9f;
+}
+
+.games-date-row {
+  gap: 6px;
+}
+
+.date-field {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.date-field input[type="date"] {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  border-radius: 4px;
+  padding: 3px 5px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color-scheme: dark;
+}
+
+.date-field input[type="date"]:focus {
+  outline: none;
+  border-color: var(--accent-green);
+}
+
 /* ==================== RESPONSIVE ==================== */
 @media (max-width: 960px) {
   .analyze-layout,

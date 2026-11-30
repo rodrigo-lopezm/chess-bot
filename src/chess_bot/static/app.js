@@ -83,6 +83,13 @@
     activeTab: "analyze",
     username: "",
     games: [],
+    gamesTotalCount: 0,
+    gameFilters: {
+      outcome: "",
+      timeClass: "",
+      dateFrom: "",
+      dateTo: "",
+    },
     currentGame: null,
     plyIndex: 0, // 0 = start pos, 1..N = after move N
     analyzeFlipped: false,
@@ -981,23 +988,83 @@
     updateAnalyzeView();
   }
 
+  function hasActiveGameFilters() {
+    const f = state.gameFilters;
+    return Boolean(f.outcome || f.timeClass || f.dateFrom || f.dateTo);
+  }
+
+  function setGameOutcomeFilter(outcome) {
+    state.gameFilters.outcome = outcome || "";
+    document.querySelectorAll("#outcome-filter-group .filter-pill").forEach((btn) => {
+      btn.classList.toggle("active", (btn.dataset.outcome || "") === state.gameFilters.outcome);
+    });
+    loadGamesList();
+  }
+
+  function clearGameFilters() {
+    state.gameFilters = { outcome: "", timeClass: "", dateFrom: "", dateTo: "" };
+    document.querySelectorAll("#outcome-filter-group .filter-pill").forEach((btn) => {
+      btn.classList.toggle("active", (btn.dataset.outcome || "") === "");
+    });
+    const tcEl = $("filter-time-class");
+    if (tcEl) tcEl.value = "";
+    const fromEl = $("filter-date-from");
+    if (fromEl) fromEl.value = "";
+    const toEl = $("filter-date-to");
+    if (toEl) toEl.value = "";
+    loadGamesList();
+  }
+
   async function loadGamesList() {
     const select = $("game-select");
+    const countLabel = $("games-count-label");
     select.innerHTML = '<option value="">Loading games...</option>';
     try {
-      const data = await apiJson("/api/games");
+      const params = new URLSearchParams();
+      if (state.username.trim()) {
+        params.set("username", state.username.trim());
+      }
+      if (state.gameFilters.outcome) {
+        params.set("outcome", state.gameFilters.outcome);
+      }
+      if (state.gameFilters.timeClass) {
+        params.set("time_class", state.gameFilters.timeClass);
+      }
+      if (state.gameFilters.dateFrom) {
+        params.set("date_from", state.gameFilters.dateFrom);
+      }
+      if (state.gameFilters.dateTo) {
+        params.set("date_to", state.gameFilters.dateTo);
+      }
+      const qs = params.toString();
+      const data = await apiJson(`/api/games${qs ? `?${qs}` : ""}`);
       state.games = data.games || [];
+      const totalCount = Number(data.total_count ?? state.games.length);
+      const matchedCount = Number(data.matched_count ?? state.games.length);
+      state.gamesTotalCount = totalCount;
+
       if (!state.username && data.default_username) {
         state.username = data.default_username;
         $("global-username").value = state.username;
       }
 
+      if (countLabel) {
+        countLabel.textContent = hasActiveGameFilters()
+          ? `${matchedCount} / ${totalCount} matching`
+          : `${totalCount} ${totalCount === 1 ? "game" : "games"}`;
+      }
+
       if (state.games.length === 0) {
-        select.innerHTML = '<option value="">No games stored in SQLite</option>';
-        $("game-meta-bar").innerHTML =
-          '<span class="muted">Run <code>chess-bot analyze</code> to populate the database.</span>';
+        const filtered = hasActiveGameFilters() && totalCount > 0;
+        select.innerHTML = filtered
+          ? '<option value="">No games match current filters</option>'
+          : '<option value="">No games stored in SQLite</option>';
+        $("game-meta-bar").innerHTML = filtered
+          ? '<span class="muted">No games match the selected outcome, speed, or date filters.</span>'
+          : '<span class="muted">Run <code>chess-bot analyze</code> or click <strong>Sync Games</strong> to populate the database.</span>';
         state.currentGame = null;
         state.plyIndex = 0;
+        state.pvPreview = null;
         renderMovesList();
         updateAnalyzeView();
         return;
@@ -1005,16 +1072,20 @@
 
       select.innerHTML = state.games
         .map((g) => {
+          const tc = g.time_class ? ` [${g.time_class}]` : "";
           const opening = g.eco ? ` · ${g.eco}` : "";
-          const label = `${g.date || "????"} · ${g.white} vs ${g.black} (${g.result})${opening}`;
+          const label = `${g.date || "????"}${tc} · ${g.white} vs ${g.black} (${g.result})${opening}`;
           return `<option value="${escapeHtml(g.id)}">${escapeHtml(label)}</option>`;
         })
         .join("");
 
       const currentId = state.currentGame?.id;
-      const nextId = state.games.some((g) => g.id === currentId) ? currentId : state.games[0].id;
+      const keepCurrent = state.games.some((g) => g.id === currentId);
+      const nextId = keepCurrent ? currentId : state.games[0].id;
       select.value = nextId;
-      await loadGameDetail(nextId);
+      if (!keepCurrent || !state.currentGame) {
+        await loadGameDetail(nextId);
+      }
     } catch (err) {
       select.innerHTML = '<option value="">Error loading games</option>';
       $("game-meta-bar").innerHTML = `<span class="muted">${escapeHtml(err.message)}</span>`;
@@ -1819,6 +1890,9 @@
     });
 
     $("global-username").addEventListener("change", () => {
+      if (state.gameFilters.outcome) {
+        loadGamesList();
+      }
       if (state.activeTab === "profile") {
         loadProfile();
       }
@@ -1835,8 +1909,25 @@
       }
     });
 
-    // Analyze controls
+    // Analyze controls & game filters
     $("btn-refresh-games").addEventListener("click", loadGamesList);
+    document.querySelectorAll("#outcome-filter-group .filter-pill").forEach((btn) => {
+      btn.addEventListener("click", () => setGameOutcomeFilter(btn.dataset.outcome || ""));
+    });
+    $("filter-time-class").addEventListener("change", (e) => {
+      state.gameFilters.timeClass = e.target.value;
+      loadGamesList();
+    });
+    $("filter-date-from").addEventListener("change", (e) => {
+      state.gameFilters.dateFrom = e.target.value;
+      loadGamesList();
+    });
+    $("filter-date-to").addEventListener("change", (e) => {
+      state.gameFilters.dateTo = e.target.value;
+      loadGamesList();
+    });
+    $("btn-clear-game-filters").addEventListener("click", clearGameFilters);
+
     $("game-select").addEventListener("change", (e) => {
       state.manualFlip = false;
       loadGameDetail(e.target.value);

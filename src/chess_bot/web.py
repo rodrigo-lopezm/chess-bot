@@ -8,6 +8,7 @@ clean, zero-build-step local web application.
 from __future__ import annotations
 
 from contextlib import nullcontext
+from datetime import date as date_type
 import io
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any, Callable, Optional
 
 import chess
 import chess.pgn
+from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -31,7 +33,7 @@ from chess_bot.explorer import (
     find_opening_deviation,
 )
 from chess_bot.ingestion import ChessComClient
-from chess_bot.metrics import compute_accuracy_percent
+from chess_bot.metrics import classify_time_control, compute_accuracy_percent
 from chess_bot.models import AnalyzedGame, EvaluatedMove, MoveClassification
 from chess_bot.openings import OpeningMatch, detect_opening, is_ply_in_book
 from chess_bot.profile import build_user_profile, compute_move_eval_loss
@@ -39,6 +41,7 @@ from chess_bot.trainer import ReviewCard, SpacedRepetitionTrainer, check_solutio
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 BOOK_BLUNDER_LOSS_THRESHOLD: float = 0.20
+CLASSICAL_MIN_ESTIMATED_SECONDS: float = 1800.0
 
 FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
@@ -361,8 +364,105 @@ def _serialize_due_card(
     }
 
 
+def _derive_game_time_class(time_control: Optional[str]) -> Optional[str]:
+    """Derive a game's speed category (``bullet``, ``blitz``, ``rapid``, ``classical``, ``daily``).
+
+    Delegates standard numeric time controls to ``metrics.classify_time_control``,
+    distinguishes long classical games (estimated duration >= 1800s), and recognizes
+    Chess.com daily notation (e.g. ``1/86400``).
+    """
+    if not time_control:
+        return None
+    cleaned = time_control.strip().lower()
+    if not cleaned or cleaned in {"-", "?"}:
+        return None
+    if cleaned in {"bullet", "blitz", "rapid", "classical", "daily"}:
+        return cleaned
+    if cleaned == "correspondence":
+        return "daily"
+    if "/" in cleaned:
+        return "daily"
+
+    parts = cleaned.split("+")
+    if len(parts) > 2:
+        return None
+    try:
+        base_seconds = float(parts[0])
+        increment_seconds = float(parts[1]) if len(parts) == 2 else 0.0
+        classified = classify_time_control(base_seconds, increment_seconds)
+    except ValueError:
+        return None
+
+    estimated_duration = base_seconds + 40.0 * increment_seconds
+    if estimated_duration >= CLASSICAL_MIN_ESTIMATED_SECONDS:
+        return "classical"
+    return classified.value
+
+
+def _normalize_iso_date(raw: Optional[str]) -> Optional[str]:
+    """Normalize ``YYYY-MM-DD``, ``YYYY.MM.DD``, or ISO timestamp strings to ``YYYY-MM-DD``."""
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if len(cleaned) < 10:
+        return None
+    prefix = cleaned[:10].replace(".", "-")
+    try:
+        parsed = date_type.fromisoformat(prefix)
+    except ValueError:
+        return None
+    return parsed.isoformat()
+
+
+def _parse_multi_query(values: Optional[list[str]]) -> set[str]:
+    """Normalize repeatable or comma-separated query parameters into a lowercase set."""
+    if not values:
+        return set()
+    parsed: set[str] = set()
+    for item in values:
+        for part in item.split(","):
+            token = part.strip().lower()
+            if token:
+                parsed.add(token)
+    return parsed
+
+
+def _evaluate_user_outcome(
+    white: str,
+    black: str,
+    result: Optional[str],
+    username_lower: Optional[str],
+) -> Optional[str]:
+    """Evaluate ``win`` / ``loss`` / ``draw`` relative to ``username_lower`` (or draw if neutral)."""
+    res = (result or "").strip()
+    if username_lower:
+        is_white = white.strip().lower() == username_lower
+        is_black = black.strip().lower() == username_lower
+        if not is_white and not is_black:
+            return None
+        if res == "1/2-1/2":
+            return "draw"
+        if is_white and not is_black:
+            if res == "1-0":
+                return "win"
+            if res == "0-1":
+                return "loss"
+            return None
+        if is_black and not is_white:
+            if res == "0-1":
+                return "win"
+            if res == "1-0":
+                return "loss"
+            return None
+        return "win" if res in {"1-0", "0-1"} else None
+
+    if res == "1/2-1/2":
+        return "draw"
+    return None
+
+
 def create_app(
-    db_path: str | Path = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
     *,
     explorer_client_factory: Optional[Callable[[Database], LichessExplorerClient]] = None,
     chesscom_client_factory: Optional[Callable[[], ChessComClient]] = None,
@@ -371,7 +471,8 @@ def create_app(
     """Create and configure the local chess_bot FastAPI application.
 
     Args:
-        db_path: Path to the SQLite database file (defaults to ``data/chess_bot.db``).
+        db_path: Path to the SQLite database file (defaults to ``CHESS_BOT_DB_PATH``,
+            ``CHESS_BOT_DB``, or ``data/chess_bot.db``).
         explorer_client_factory: Optional factory creating a ``LichessExplorerClient``
             bound to the request's ``Database`` instance (useful for offline tests).
         chesscom_client_factory: Optional factory creating a ``ChessComClient`` for
@@ -382,7 +483,16 @@ def create_app(
     Returns:
         Configured ``FastAPI`` application serving the SPA and JSON APIs.
     """
-    resolved_db_path = str(db_path)
+    load_dotenv(override=False)
+    resolved_db_path = str(
+        db_path
+        if db_path is not None
+        else (
+            os.environ.get("CHESS_BOT_DB_PATH")
+            or os.environ.get("CHESS_BOT_DB")
+            or DEFAULT_DB_PATH
+        )
+    )
     app = FastAPI(
         title="chess-bot Local Coach",
         description="Local-first chess post-game analyzer, SM-2 blunder trainer, and profile dashboard.",
@@ -582,9 +692,50 @@ def create_app(
         return _sync_snapshot()
 
     @app.get("/api/games")
-    def list_games(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
-        """List stored games from SQLite with move counts."""
+    def list_games(
+        limit: int = Query(default=100, ge=1, le=500),
+        username: Optional[str] = Query(default=None),
+        outcome: Optional[list[str]] = Query(default=None),
+        time_class: Optional[list[str]] = Query(default=None),
+        date_from: Optional[str] = Query(default=None),
+        date_to: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        """List stored games from SQLite with derived time_class and optional filters."""
         default_user = (os.environ.get("CHESSCOM_USER") or "").strip() or None
+        effective_user = (username or default_user or "").strip().lower() or None
+
+        outcome_filters = _parse_multi_query(outcome)
+        valid_outcomes = {"win", "loss", "draw"}
+        invalid_outcomes = outcome_filters - valid_outcomes
+        if invalid_outcomes:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Invalid outcome filter(s): {', '.join(sorted(invalid_outcomes))}. "
+                    "Expected win, loss, or draw."
+                ),
+            )
+
+        time_class_filters = _parse_multi_query(time_class)
+
+        norm_date_from: Optional[str] = None
+        if date_from and date_from.strip():
+            norm_date_from = _normalize_iso_date(date_from)
+            if norm_date_from is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid date_from '{date_from}'. Expected YYYY-MM-DD or YYYY.MM.DD.",
+                )
+
+        norm_date_to: Optional[str] = None
+        if date_to and date_to.strip():
+            norm_date_to = _normalize_iso_date(date_to)
+            if norm_date_to is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid date_to '{date_to}'. Expected YYYY-MM-DD or YYYY.MM.DD.",
+                )
+
         with _open_db() as db:
             cursor = db._conn.execute(
                 """
@@ -603,28 +754,66 @@ def create_app(
                 LEFT JOIN moves m ON m.game_id = g.game_id
                 GROUP BY g.game_id
                 ORDER BY g.date DESC, g.game_id ASC
-                LIMIT ?
-                """,
-                (limit,),
+                """
             )
             rows = cursor.fetchall()
 
+        total_count = len(rows)
+        matched: list[dict[str, Any]] = []
+
+        for row in rows:
+            derived_tc = _derive_game_time_class(row["time_control"])
+            user_outcome = _evaluate_user_outcome(
+                row["white"],
+                row["black"],
+                row["result"],
+                effective_user,
+            )
+            norm_game_date = _normalize_iso_date(row["date"])
+
+            if outcome_filters and user_outcome not in outcome_filters:
+                continue
+            if time_class_filters and (derived_tc is None or derived_tc not in time_class_filters):
+                continue
+            if norm_date_from is not None and (
+                norm_game_date is None or norm_game_date < norm_date_from
+            ):
+                continue
+            if norm_date_to is not None and (
+                norm_game_date is None or norm_game_date > norm_date_to
+            ):
+                continue
+
+            matched.append(
+                {
+                    "id": row["game_id"],
+                    "white": row["white"],
+                    "black": row["black"],
+                    "date": row["date"],
+                    "result": row["result"],
+                    "eco": row["eco"],
+                    "opening_name": row["opening_name"],
+                    "time_control": row["time_control"],
+                    "time_class": derived_tc,
+                    "user_outcome": user_outcome,
+                    "analyzed": bool(row["analyzed"]),
+                    "total_plies": int(row["total_plies"]),
+                    "_sort_date": norm_game_date or (row["date"] or ""),
+                }
+            )
+
+        matched.sort(key=lambda g: (g["_sort_date"], g["id"]), reverse=True)
+        matched_count = len(matched)
         games = [
-            {
-                "id": row["game_id"],
-                "white": row["white"],
-                "black": row["black"],
-                "date": row["date"],
-                "result": row["result"],
-                "eco": row["eco"],
-                "opening_name": row["opening_name"],
-                "time_control": row["time_control"],
-                "analyzed": bool(row["analyzed"]),
-                "total_plies": int(row["total_plies"]),
-            }
-            for row in rows
+            {k: v for k, v in item.items() if k != "_sort_date"}
+            for item in matched[:limit]
         ]
-        return {"games": games, "default_username": default_user}
+        return {
+            "games": games,
+            "total_count": total_count,
+            "matched_count": matched_count,
+            "default_username": default_user,
+        }
 
     @app.get("/api/games/{game_id:path}/explore")
     def explore_game_opening(

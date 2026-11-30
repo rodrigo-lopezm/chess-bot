@@ -175,6 +175,10 @@ def test_static_root_and_assets(seeded_db: Path) -> None:
     assert "btn-open-sync" in resp.text
     assert "btn-next-mistake" in resp.text
     assert "train-why-box" in resp.text
+    assert "games-filter-bar" in resp.text
+    assert "filter-time-class" in resp.text
+    assert "filter-date-from" in resp.text
+    assert "btn-clear-game-filters" in resp.text
 
     fav = client.get("/favicon.ico")
     assert fav.status_code == 200
@@ -186,6 +190,7 @@ def test_static_root_and_assets(seeded_db: Path) -> None:
     assert "--sq-dark" in css.text
     assert ".cls-book" in css.text
     assert ".accuracy-pill" in css.text
+    assert ".games-filter-bar" in css.text
 
     js = client.get("/static/app.js")
     assert js.status_code == 200
@@ -197,6 +202,8 @@ def test_static_root_and_assets(seeded_db: Path) -> None:
     assert "jumpToNextMistake" in js.text
     assert "startSyncGames" in js.text
     assert "renderTrainWhyBox" in js.text
+    assert "setGameOutcomeFilter" in js.text
+    assert "clearGameFilters" in js.text
 
 
 def test_list_games_and_get_game_detail(seeded_db: Path) -> None:
@@ -746,5 +753,156 @@ def test_sync_games_endpoint_and_status(tmp_path: Path) -> None:
     err_status = err_client.get("/api/sync/status").json()
     assert err_status["running"] is False
     assert err_status["last_error"] == "Chess.com API unavailable"
+
+
+def test_list_games_filtering_outcome_time_class_and_dates(tmp_path: Path) -> None:
+    """GET /api/games exposes time_class and filters by user-relative outcome, speed, and date range."""
+    db_path = tmp_path / "filter_test.db"
+    sample_games = [
+        AnalyzedGame(
+            game_id="g_bullet_win",
+            white="Alice",
+            black="Bob",
+            date="2026.01.10",
+            result="1-0",
+            time_control="60",
+            analyzed=True,
+            moves=[],
+        ),
+        AnalyzedGame(
+            game_id="g_blitz_loss",
+            white="Carol",
+            black="Alice",
+            date="2026-02-15",
+            result="1-0",
+            time_control="180+2",
+            analyzed=True,
+            moves=[],
+        ),
+        AnalyzedGame(
+            game_id="g_rapid_draw",
+            white="Alice",
+            black="Dave",
+            date="2026.03.05",
+            result="1/2-1/2",
+            time_control="600",
+            analyzed=True,
+            moves=[],
+        ),
+        AnalyzedGame(
+            game_id="g_classical_win",
+            white="Eve",
+            black="Alice",
+            date="2026-03-20",
+            result="0-1",
+            time_control="1800+30",
+            analyzed=True,
+            moves=[],
+        ),
+        AnalyzedGame(
+            game_id="g_daily_other",
+            white="Bob",
+            black="Carol",
+            date="2026.04.01",
+            result="1-0",
+            time_control="1/86400",
+            analyzed=True,
+            moves=[],
+        ),
+    ]
+
+    with Database(str(db_path)) as db:
+        for game in sample_games:
+            db.save_game(game)
+
+    client = TestClient(create_app(db_path))
+
+    # 1. Unfiltered exposes derived time_class and counts
+    all_resp = client.get("/api/games")
+    assert all_resp.status_code == 200
+    all_body = all_resp.json()
+    assert all_body["total_count"] == 5
+    assert all_body["matched_count"] == 5
+    tc_by_id = {g["id"]: g["time_class"] for g in all_body["games"]}
+    assert tc_by_id == {
+        "g_bullet_win": "bullet",
+        "g_blitz_loss": "blitz",
+        "g_rapid_draw": "rapid",
+        "g_classical_win": "classical",
+        "g_daily_other": "daily",
+    }
+
+    # 2. User-relative outcomes for Alice (win / loss / draw / comma-separated / repeatable)
+    win_body = client.get("/api/games?username=Alice&outcome=win").json()
+    assert {g["id"] for g in win_body["games"]} == {"g_bullet_win", "g_classical_win"}
+    assert win_body["matched_count"] == 2
+    assert win_body["total_count"] == 5
+
+    loss_body = client.get("/api/games?username=Alice&outcome=loss").json()
+    assert [g["id"] for g in loss_body["games"]] == ["g_blitz_loss"]
+
+    draw_body = client.get("/api/games?username=Alice&outcome=draw").json()
+    assert [g["id"] for g in draw_body["games"]] == ["g_rapid_draw"]
+
+    comma_body = client.get("/api/games?username=Alice&outcome=loss,draw").json()
+    assert {g["id"] for g in comma_body["games"]} == {"g_blitz_loss", "g_rapid_draw"}
+
+    repeat_body = client.get("/api/games?username=Alice&outcome=win&outcome=draw").json()
+    assert {g["id"] for g in repeat_body["games"]} == {
+        "g_bullet_win",
+        "g_classical_win",
+        "g_rapid_draw",
+    }
+
+    # Perspective flips cleanly for Bob
+    bob_wins = client.get("/api/games?username=Bob&outcome=win").json()
+    assert [g["id"] for g in bob_wins["games"]] == ["g_daily_other"]
+    bob_losses = client.get("/api/games?username=Bob&outcome=loss").json()
+    assert [g["id"] for g in bob_losses["games"]] == ["g_bullet_win"]
+
+    # 3. Time class filtering (single & comma-separated)
+    assert [g["id"] for g in client.get("/api/games?time_class=blitz").json()["games"]] == [
+        "g_blitz_loss"
+    ]
+    assert [g["id"] for g in client.get("/api/games?time_class=classical").json()["games"]] == [
+        "g_classical_win"
+    ]
+    assert [g["id"] for g in client.get("/api/games?time_class=daily").json()["games"]] == [
+        "g_daily_other"
+    ]
+    multi_tc = client.get("/api/games?time_class=bullet,rapid").json()
+    assert {g["id"] for g in multi_tc["games"]} == {"g_bullet_win", "g_rapid_draw"}
+
+    # 4. Date range filtering accepting both YYYY.MM.DD and YYYY-MM-DD
+    range_body = client.get("/api/games?date_from=2026.02.01&date_to=2026-03-10").json()
+    assert {g["id"] for g in range_body["games"]} == {"g_blitz_loss", "g_rapid_draw"}
+
+    # 5. Combined outcome + time_class + date_from filter
+    combined = client.get(
+        "/api/games?username=Alice&outcome=win&time_class=classical&date_from=2026-03-01"
+    ).json()
+    assert [g["id"] for g in combined["games"]] == ["g_classical_win"]
+
+    # 6. Invalid filter parameters return HTTP 400
+    assert client.get("/api/games?outcome=invalid").status_code == 400
+    assert client.get("/api/games?date_from=not-a-date").status_code == 400
+    assert client.get("/api/games?date_to=2026-99-99").status_code == 400
+
+
+def test_create_app_calls_load_dotenv_non_overriding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """create_app invokes load_dotenv(override=False) on startup so shell env vars win."""
+    calls: list[dict[str, object]] = []
+
+    def fake_load_dotenv(*args: object, **kwargs: object) -> bool:
+        calls.append(dict(kwargs))
+        return True
+
+    monkeypatch.setattr("chess_bot.web.load_dotenv", fake_load_dotenv)
+    create_app(tmp_path / "env_check.db")
+    assert calls == [{"override": False}]
+
 
 

@@ -121,7 +121,41 @@
           <div class="card">
             <div class="card-header">
               <label for="game-select" class="card-title">Stored Games</label>
-              <button class="btn-ghost" id="btn-refresh-games" title="Reload games">↻</button>
+              <div class="games-header-right">
+                <span class="muted small" id="games-count-label">0 games</span>
+                <button class="btn-ghost" id="btn-refresh-games" title="Reload games">↻</button>
+              </div>
+            </div>
+            <div class="games-filter-bar" id="games-filter-bar">
+              <div class="games-filter-row">
+                <div class="outcome-pills" id="outcome-filter-group" role="group" aria-label="Filter by outcome">
+                  <button type="button" class="filter-pill active" data-outcome="">All</button>
+                  <button type="button" class="filter-pill" data-outcome="win">Win</button>
+                  <button type="button" class="filter-pill" data-outcome="loss">Loss</button>
+                  <button type="button" class="filter-pill" data-outcome="draw">Draw</button>
+                </div>
+                <select id="filter-time-class" class="select-mini" aria-label="Filter by time class">
+                  <option value="">All speeds</option>
+                  <option value="bullet">Bullet</option>
+                  <option value="blitz">Blitz</option>
+                  <option value="rapid">Rapid</option>
+                  <option value="classical">Classical</option>
+                  <option value="daily">Daily</option>
+                </select>
+              </div>
+              <div class="games-filter-row games-date-row">
+                <label class="date-field">
+                  <span>From</span>
+                  <input id="filter-date-from" type="date" aria-label="From date" />
+                </label>
+                <label class="date-field">
+                  <span>To</span>
+                  <input id="filter-date-to" type="date" aria-label="To date" />
+                </label>
+                <button type="button" class="btn-secondary btn-sm" id="btn-clear-game-filters" title="Clear game filters">
+                  Clear
+                </button>
+              </div>
             </div>
             <select id="game-select" class="select-input">
               <option value="">Loading games...</option>
