@@ -198,3 +198,15 @@ def test_extract_tactical_facts_integration() -> None:
     blunder_move = chess.Move.from_uci("f3e5")
     facts3 = extract_tactical_facts(b2, blunder_move)
     assert any("Hangs knight on e5" in f for f in facts3)
+
+
+def test_extract_tactical_facts_score_mate_pov() -> None:
+    """Negative mover-POV mate triggers allowed mate; positive mover-POV mate does not."""
+    board = chess.Board()
+    move = chess.Move.from_uci("e2e4")
+
+    losing_facts = extract_tactical_facts(board, move, score_mate_after=-3)
+    assert any("Allowed forced mate in 3" in f for f in losing_facts)
+
+    winning_facts = extract_tactical_facts(board, move, score_mate_after=3)
+    assert not any("Allowed forced mate" in f for f in winning_facts)

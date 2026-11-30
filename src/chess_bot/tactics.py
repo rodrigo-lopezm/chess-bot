@@ -527,13 +527,21 @@ def detect_missed_blunder(
             score_mate_before is not None and score_mate_before > 0
         )
         eval_dropped = (
-            score_cp_before is not None
-            and score_cp_after is not None
-            and (score_cp_before - score_cp_after) >= 150
-        ) or (
-            score_mate_before is not None
-            and score_mate_before > 0
-            and (score_mate_after is None or score_mate_after <= 0)
+            (
+                score_cp_before is not None
+                and score_cp_after is not None
+                and (score_cp_before - score_cp_after) >= 150
+            )
+            or (
+                score_cp_before is not None
+                and score_mate_after is not None
+                and score_mate_after < 0
+            )
+            or (
+                score_mate_before is not None
+                and score_mate_before > 0
+                and (score_mate_after is None or score_mate_after <= 0)
+            )
         )
 
         if had_winning_eval and eval_dropped:
@@ -634,10 +642,11 @@ def extract_tactical_facts(
                 f"Exposes hanging {hp.piece_name} on {hp.square_name}: {hp.reason}"
             )
 
-    # 5. Allowed mates (in board_after, it is enemy turn)
+    # 5. Allowed mates (in board_after, it is enemy turn; score_mate_after is from mover POV)
+    opponent_score_mate = -score_mate_after if score_mate_after is not None else None
     allowed_mates = detect_allowed_mate(
         board_after,
-        score_mate=score_mate_after,
+        score_mate=opponent_score_mate,
         pv=pv,
     )
     facts.extend(allowed_mates)
