@@ -23,6 +23,13 @@ import httpx
 
 from chess_bot.database import Database, DEFAULT_DB_PATH
 from chess_bot.engine import StockfishEvaluator
+from chess_bot.explorer import (
+    ExplorerError,
+    ExplorerPosition,
+    LichessExplorerClient,
+    OpeningDeviation,
+    find_opening_deviation,
+)
 from chess_bot.ingestion import ChessComClient, parse_clock
 from chess_bot.metrics import (
     TimeClass,
@@ -1094,6 +1101,155 @@ def handle_train(args: argparse.Namespace) -> int:
 
 
 # ============================================================================
+# Subcommand: explore
+# ============================================================================
+
+def _extract_game_moves_san(game: AnalyzedGame) -> list[str]:
+    """Extract ordered SAN moves from a stored ``AnalyzedGame`` (moves list or PGN fallback)."""
+    if game.moves:
+        return [m.move_san for m in sorted(game.moves, key=lambda m: m.ply)]
+    if game.pgn:
+        parsed = chess.pgn.read_game(io.StringIO(game.pgn))
+        if parsed is not None:
+            board = parsed.board()
+            sans: list[str] = []
+            for move in parsed.mainline_moves():
+                sans.append(board.san(move))
+                board.push(move)
+            return sans
+    return []
+
+
+def _print_explorer_moves_and_games(
+    moves: Sequence[object],
+    top_games: Sequence[object],
+    *,
+    moves_heading: str = "Top Moves",
+) -> None:
+    """Print Opening Explorer candidate moves and GM model game references."""
+    print(f"\n{moves_heading} ({len(moves)}):")
+    if moves:
+        for m in moves:
+            avg_part = f" | Avg {m.average_rating}" if m.average_rating is not None else ""  # type: ignore[attr-defined]
+            print(
+                f"  {m.san:<8s} {m.total_games:>8d} game(s) | "  # type: ignore[attr-defined]
+                f"W {m.win_rate * 100:5.1f}% / D {m.draw_rate * 100:5.1f}% / "  # type: ignore[attr-defined]
+                f"B {m.loss_rate * 100:5.1f}%{avg_part}"  # type: ignore[attr-defined]
+            )
+    else:
+        print("  None found.")
+
+    print(f"\nGM / Model Games ({len(top_games)}):")
+    if top_games:
+        for g in top_games:
+            w_rat = f" ({g.white_rating})" if g.white_rating is not None else ""  # type: ignore[attr-defined]
+            b_rat = f" ({g.black_rating})" if g.black_rating is not None else ""  # type: ignore[attr-defined]
+            date_part = f" [{g.month}]" if g.month else (f" [{g.year}]" if g.year else "")  # type: ignore[attr-defined]
+            result_part = (
+                "1-0" if g.winner == "white" else ("0-1" if g.winner == "black" else "1/2-1/2")  # type: ignore[attr-defined]
+            )
+            print(f"  - {g.white}{w_rat} vs {g.black}{b_rat}{date_part}: {result_part} | {g.url}")  # type: ignore[attr-defined]
+    else:
+        print("  None found.")
+
+
+def handle_explore(args: argparse.Namespace) -> int:
+    """Query Lichess Opening Explorer for a FEN or detect opening deviation for a stored game."""
+    fen: Optional[str] = getattr(args, "fen", None)
+    game_id: Optional[str] = getattr(args, "game_id", None)
+    if not fen and not game_id:
+        sys.stderr.write("Error: specify --fen or --game-id.\n")
+        return 1
+
+    source: str = getattr(args, "source", "masters") or "masters"
+    ratings: Optional[str] = getattr(args, "ratings", None)
+    speeds: Optional[str] = getattr(args, "speeds", None)
+    no_cache: bool = bool(getattr(args, "no_cache", False))
+    use_db = (not no_cache) or bool(game_id)
+
+    db_ctx = _get_db(getattr(args, "db", None)) if use_db else nullcontext(None)
+    try:
+        with db_ctx as db:
+            cache = None if no_cache else db
+            client = LichessExplorerClient(cache=cache)
+
+            if fen:
+                position: ExplorerPosition = client.query_position(
+                    fen,
+                    source=source,
+                    ratings=ratings,
+                    speeds=speeds,
+                )
+                if args.json:
+                    print(json.dumps(position.to_dict(), indent=2))
+                    return 0
+
+                print(f"=== Lichess Opening Explorer ({position.source}) ===")
+                print(f"FEN:          {position.fen}")
+                print(f"ECO:          {position.opening_eco or 'N/A'}")
+                print(f"Opening:      {position.opening_name or 'Unknown'}")
+                print(f"Total Games:  {position.total_games}")
+                _print_explorer_moves_and_games(position.moves, position.top_games)
+                return 0
+
+            assert game_id is not None and db is not None
+            game = db.get_game(game_id)
+            if game is None:
+                sys.stderr.write(f"Error: Game '{game_id}' not found in SQLite database.\n")
+                return 1
+
+            moves_san = _extract_game_moves_san(game)
+            if not moves_san:
+                sys.stderr.write(f"Error: Game '{game_id}' has no recorded moves.\n")
+                return 1
+
+            max_plies: int = getattr(args, "max_plies", 24)
+            min_games: int = getattr(args, "min_games", 5)
+            deviation: OpeningDeviation = find_opening_deviation(
+                moves_san,
+                client,
+                max_plies=max_plies,
+                min_games=min_games,
+                source=source,
+                ratings=ratings,
+                speeds=speeds,
+            )
+
+            if args.json:
+                payload = {
+                    "game_id": game.game_id,
+                    "white": game.white,
+                    "black": game.black,
+                    **deviation.to_dict(),
+                }
+                print(json.dumps(payload, indent=2))
+                return 0
+
+            print(f"=== Opening Deviation ({deviation.source}): {game.white} vs {game.black} ===")
+            print(f"Game ID:          {game.game_id}")
+            print(f"ECO:              {deviation.opening_eco or game.eco or 'N/A'}")
+            print(f"Opening:          {deviation.opening_name or game.opening_name or 'Unknown'}")
+            if deviation.in_book:
+                print(f"Status:           In book through ply {deviation.last_book_ply}")
+            else:
+                print(
+                    f"Deviation:        Ply {deviation.deviation_ply} "
+                    f"({deviation.deviated_move_san}) — left theory after ply {deviation.last_book_ply}"
+                )
+            print(f"Last Book FEN:    {deviation.last_book_fen}")
+            print(f"Book Games:       {deviation.total_book_games}")
+            _print_explorer_moves_and_games(
+                deviation.recommended_moves,
+                deviation.top_games,
+                moves_heading="Recommended Continuations",
+            )
+            return 0
+    except (ValueError, ExplorerError) as exc:
+        sys.stderr.write(f"Error querying Lichess Opening Explorer: {exc}\n")
+        return 1
+
+
+# ============================================================================
 # Argument Parser and Main
 # ============================================================================
 
@@ -1225,6 +1381,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--limit", type=int, default=10, help="Maximum due cards to list (default: 10)")
     p_train.add_argument("--json", action="store_true", help="Output result as JSON")
 
+    # Subcommand: explore
+    p_explore = subparsers.add_parser(
+        "explore",
+        help="Query Lichess Opening Explorer and GM model games (with SQLite cache)",
+    )
+    explore_target = p_explore.add_mutually_exclusive_group()
+    explore_target.add_argument("--fen", type=str, help="FEN position to explore")
+    explore_target.add_argument(
+        "--game-id",
+        type=str,
+        help="Stored SQLite game ID to run opening deviation detection on",
+    )
+    p_explore.add_argument(
+        "--source",
+        type=str,
+        choices=["masters", "lichess"],
+        default="masters",
+        help="Lichess Opening Explorer database source (default: masters)",
+    )
+    p_explore.add_argument(
+        "--ratings",
+        type=str,
+        help="Comma-separated rating brackets for --source lichess (e.g. '1600,1800,2000')",
+    )
+    p_explore.add_argument(
+        "--speeds",
+        type=str,
+        help="Comma-separated speed filters for --source lichess (e.g. 'blitz,rapid')",
+    )
+    p_explore.add_argument(
+        "--max-plies",
+        type=int,
+        default=24,
+        help="Maximum opening plies to walk for --game-id (default: 24)",
+    )
+    p_explore.add_argument(
+        "--min-games",
+        type=int,
+        default=5,
+        help="Minimum database games required to remain in book for --game-id (default: 5)",
+    )
+    p_explore.add_argument("--db", type=str, help="Path to SQLite database file (games + cache)")
+    p_explore.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass SQLite explorer_cache and query the API directly",
+    )
+    p_explore.add_argument("--json", action="store_true", help="Output result as JSON")
+
     return parser
 
 
@@ -1249,6 +1454,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return handle_profile(args)
     elif args.command == "train":
         return handle_train(args)
+    elif args.command == "explore":
+        return handle_explore(args)
     else:
         parser.print_help()
         return 1

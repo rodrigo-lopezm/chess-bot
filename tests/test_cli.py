@@ -1115,4 +1115,222 @@ def test_format_move_label_player_attribution() -> None:
     assert _format_move_label(fallback_move, user_color=None) == "[Black] 3... exd4"
 
 
+def test_cli_explore_fen_text_json_and_sqlite_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise 'explore --fen' with masters/lichess sources, --ratings, --json, and SQLite caching."""
+    import chess
+    import httpx
+    from chess_bot.explorer import LichessExplorerClient
+
+    db_file = tmp_path / "explore_cli.db"
+    http_calls: list[httpx.Request] = []
+
+    payload = {
+        "white": 200,
+        "draws": 200,
+        "black": 100,
+        "opening": {"eco": "C42", "name": "Petrov's Defense"},
+        "moves": [
+            {
+                "uci": "f3e5",
+                "san": "Nxe5",
+                "white": 150,
+                "draws": 150,
+                "black": 75,
+                "averageRating": 2650,
+            }
+        ],
+        "topGames": [
+            {
+                "id": "gm001122",
+                "white": {"name": "Carlsen, Magnus", "rating": 2860},
+                "black": {"name": "Caruana, Fabiano", "rating": 2820},
+                "year": 2024,
+                "month": "2024-01",
+                "winner": "white",
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        http_calls.append(request)
+        return httpx.Response(200, json=payload)
+
+    mock_http = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(
+        "chess_bot.cli.LichessExplorerClient",
+        lambda cache=None: LichessExplorerClient(http_client=mock_http, cache=cache),
+    )
+
+    # 1. Text mode (masters) populates SQLite explorer_cache
+    ret1 = main([
+        "explore",
+        "--fen", chess.STARTING_FEN,
+        "--source", "masters",
+        "--db", str(db_file),
+    ])
+    out1 = capsys.readouterr().out
+    assert ret1 == 0
+    assert len(http_calls) == 1
+    assert "Lichess Opening Explorer (masters)" in out1
+    assert "Petrov's Defense" in out1
+    assert "Nxe5" in out1
+    assert "Carlsen, Magnus (2860) vs Caruana, Fabiano (2820)" in out1
+    assert "https://lichess.org/gm001122" in out1
+
+    # 2. Second identical call hits SQLite cache (zero additional HTTP requests)
+    ret2 = main([
+        "explore",
+        "--fen", chess.STARTING_FEN,
+        "--source", "masters",
+        "--db", str(db_file),
+        "--json",
+    ])
+    out2 = json.loads(capsys.readouterr().out)
+    assert ret2 == 0
+    assert len(http_calls) == 1
+    assert out2["source"] == "masters"
+    assert out2["opening_eco"] == "C42"
+    assert out2["moves"][0]["san"] == "Nxe5"
+
+    # 3. Lichess source with --ratings forwards ratings filter
+    ret3 = main([
+        "explore",
+        "--fen", chess.STARTING_FEN,
+        "--source", "lichess",
+        "--ratings", "1600,1800,2000",
+        "--db", str(db_file),
+        "--json",
+    ])
+    out3 = json.loads(capsys.readouterr().out)
+    assert ret3 == 0
+    assert len(http_calls) == 2
+    assert http_calls[1].url.params["ratings"] == "1600,1800,2000"
+    assert out3["source"] == "lichess"
+
+
+def test_cli_explore_game_id_deviation_and_error_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise 'explore --game-id' opening deviation detection and error handling."""
+    import chess
+    import httpx
+    from chess_bot.explorer import LichessExplorerClient
+
+    db_file = tmp_path / "explore_game.db"
+
+    # Seed a game: 1. e4 e5 2. Qh5 (deviates at ply 3)
+    b = chess.Board()
+    fen_0 = b.fen()
+    b.push_san("e4")
+    fen_1 = b.fen()
+    b.push_san("e5")
+    fen_2 = b.fen()
+    b.push_san("Qh5")
+    fen_3 = b.fen()
+
+    with Database(db_file) as db:
+        db.upsert_game(
+            AnalyzedGame(
+                game_id="dev_game_1",
+                white="Alice",
+                black="Bob",
+                eco="C20",
+                opening_name="King's Pawn Game",
+                result="0-1",
+                moves=[
+                    EvaluatedMove(ply=1, move_san="e4", move_uci="e2e4", fen_before=fen_0, fen_after=fen_1),
+                    EvaluatedMove(ply=2, move_san="e5", move_uci="e7e5", fen_before=fen_1, fen_after=fen_2),
+                    EvaluatedMove(ply=3, move_san="Qh5", move_uci="d1h5", fen_before=fen_2, fen_after=fen_3),
+                ],
+            )
+        )
+
+    fixtures = {
+        fen_0: {
+            "white": 500, "draws": 400, "black": 300,
+            "moves": [{"uci": "e2e4", "san": "e4", "white": 250, "draws": 200, "black": 150}],
+            "topGames": [],
+        },
+        fen_1: {
+            "white": 250, "draws": 200, "black": 150,
+            "opening": {"eco": "B00", "name": "King's Pawn"},
+            "moves": [{"uci": "e7e5", "san": "e5", "white": 100, "draws": 90, "black": 60}],
+            "topGames": [],
+        },
+        fen_2: {
+            "white": 100, "draws": 90, "black": 60,
+            "opening": {"eco": "C20", "name": "King's Pawn Game"},
+            "moves": [
+                {"uci": "g1f3", "san": "Nf3", "white": 80, "draws": 70, "black": 50, "averageRating": 2610},
+                {"uci": "d1h5", "san": "Qh5", "white": 1, "draws": 0, "black": 1, "averageRating": 2300},
+            ],
+            "topGames": [
+                {
+                    "id": "model777",
+                    "white": {"name": "Kasparov, Garry", "rating": 2851},
+                    "black": {"name": "Karpov, Anatoly", "rating": 2780},
+                    "year": 1990,
+                    "month": None,
+                    "winner": "white",
+                }
+            ],
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=fixtures[request.url.params["fen"]])
+
+    mock_http = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(
+        "chess_bot.cli.LichessExplorerClient",
+        lambda cache=None: LichessExplorerClient(http_client=mock_http, cache=cache),
+    )
+
+    ret_txt = main(["explore", "--game-id", "dev_game_1", "--db", str(db_file)])
+    out_txt = capsys.readouterr().out
+    assert ret_txt == 0
+    assert "Opening Deviation (masters): Alice vs Bob" in out_txt
+    assert "Ply 3 (Qh5)" in out_txt
+    assert "Nf3" in out_txt
+    assert "Kasparov, Garry (2851)" in out_txt
+
+    ret_json = main(["explore", "--game-id", "dev_game_1", "--db", str(db_file), "--json"])
+    out_json = json.loads(capsys.readouterr().out)
+    assert ret_json == 0
+    assert out_json["game_id"] == "dev_game_1"
+    assert out_json["deviation_ply"] == 3
+    assert out_json["deviated_move_san"] == "Qh5"
+    assert out_json["last_book_ply"] == 2
+    assert out_json["recommended_moves"][0]["san"] == "Nf3"
+    assert out_json["top_games"][0]["url"] == "https://lichess.org/model777"
+
+    # Error cases: missing target, unknown game_id, invalid FEN, rate-limited 429
+    assert main(["explore"]) == 1
+    assert "specify --fen or --game-id" in capsys.readouterr().err
+
+    assert main(["explore", "--game-id", "does_not_exist", "--db", str(db_file)]) == 1
+    assert "not found" in capsys.readouterr().err
+
+    assert main(["explore", "--fen", "bad-fen", "--no-cache"]) == 1
+    assert "Error querying Lichess Opening Explorer" in capsys.readouterr().err
+
+    def handler_429(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "30"})
+
+    mock_429 = httpx.Client(transport=httpx.MockTransport(handler_429))
+    monkeypatch.setattr(
+        "chess_bot.cli.LichessExplorerClient",
+        lambda cache=None: LichessExplorerClient(http_client=mock_429, cache=cache),
+    )
+    assert main(["explore", "--fen", chess.STARTING_FEN, "--no-cache"]) == 1
+    assert "429" in capsys.readouterr().err
+
+
+
 
