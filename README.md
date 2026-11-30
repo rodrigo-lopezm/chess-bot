@@ -92,6 +92,20 @@ uv run python -m chess_bot.cli train review --card-id "<CARD_ID>" --move Qxf7# -
 uv run python -m chess_bot.cli train stats
 ```
 
+### Lichess Opening Explorer & GM Model Games (`explore`)
+
+```sh
+# Query Lichess Masters database for a FEN position (results cached in SQLite)
+uv run python -m chess_bot.cli explore --fen "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3"
+
+# Query Lichess player database filtered by rating brackets and speeds
+uv run python -m chess_bot.cli explore --fen "<FEN>" --source lichess --ratings "1600,1800,2000" --speeds "blitz,rapid"
+
+# Detect where a stored SQLite game left opening theory and retrieve top continuations + GM model games
+uv run python -m chess_bot.cli explore --game-id "<GAME_ID>" --source masters
+uv run python -m chess_bot.cli explore --game-id "<GAME_ID>" --json
+```
+
 ### Manage SQLite Storage (`db`)
 
 ```sh
@@ -115,5 +129,5 @@ Pass `--db /path/to/custom.db` or set `CHESS_BOT_DB_PATH` to override the defaul
 | **Phase 2 (Necessary)** | SQLite persistence (`data/chess_bot.db`), EPD-keyed ECO opening & transposition detection, deterministic tactical fact extraction (hanging pieces, forks, pins, allowed mates, missed blunders), integrated CLI | ✅ Completed |
 | **Phase 3 (Useful)** | Time-pressure modeling ($P_t$), move time anomalies, Shannon positional entropy (`multipv=5`), SQLite/CLI persistence, local FastAPI + Chessground web UI | 🚧 Core Math & CLI Done (Web UI Pending) |
 | **Phase 4 (Optimistic)** | Bayesian phase skill profile, logistic panic-threshold regression, tilt/fatigue streak detection, top Elo leaks, SM-2 blunder puzzle trainer (`profile` & `train` CLI) | ✅ Completed |
-| **Phase 5 (Incredible)** | Lichess Opening Explorer comparison & GM model game retrieval by ECO + pawn structure | ⏳ Pending |
+| **Phase 5 (Incredible)** | Lichess Opening Explorer comparison (`masters` & `lichess`), opening deviation detection, GM model game retrieval, SQLite `explorer_cache`, `explore` CLI | ✅ Completed |
 | **Phase 6 (Magnificent)** | Grounded AI Coach explanations backed by deterministic board facts, Stockfish PV, and user profile stats | ⏳ Pending |
