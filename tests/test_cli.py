@@ -656,3 +656,215 @@ def test_cli_profile_and_train_subcommands(
     assert ret_stats == 0
     assert stats_data["total_cards"] == 1
     assert stats_data["due_cards"] == 0
+
+
+def test_analyze_optional_engine_resolves_env_and_path(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Passing --engine without a path resolves STOCKFISH_PATH first, then PATH stockfish."""
+    seen_paths: list[str] = []
+
+    class FakeEvaluator:
+        def __init__(self, engine_path: str, depth: int) -> None:
+            seen_paths.append(engine_path)
+
+        def __enter__(self) -> FakeEvaluator:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def evaluate_move(self, board: object, move: object) -> MoveEvaluation:
+            return MoveEvaluation(
+                score_cp=15,
+                score_mate=None,
+                wdl_win=0.4,
+                wdl_draw=0.5,
+                wdl_loss=0.1,
+                eval_expectation=0.65,
+                best_move_san="e4",
+                best_move_uci="e2e4",
+                classification=MoveClassification.BEST,
+                pv=["e5"],
+            )
+
+    monkeypatch.setattr("chess_bot.cli.StockfishEvaluator", FakeEvaluator)
+
+    # 1. --engine without path prefers STOCKFISH_PATH over PATH stockfish
+    monkeypatch.setenv("STOCKFISH_PATH", "/env/stockfish")
+    monkeypatch.setattr("chess_bot.cli.shutil.which", lambda name: "/usr/bin/stockfish")
+    ret1 = main(["analyze", "--pgn", "1. e4", "--engine", "--json"])
+    out1 = json.loads(capsys.readouterr().out)
+    assert ret1 == 0
+    assert out1["analyzed"] is True
+    assert seen_paths[-1] == "/env/stockfish"
+
+    # 2. --engine without path falls back to shutil.which("stockfish") when STOCKFISH_PATH is unset
+    monkeypatch.delenv("STOCKFISH_PATH", raising=False)
+    ret2 = main(["analyze", "--pgn", "1. e4", "--engine", "--json"])
+    out2 = json.loads(capsys.readouterr().out)
+    assert ret2 == 0
+    assert out2["analyzed"] is True
+    assert seen_paths[-1] == "/usr/bin/stockfish"
+
+    # 3. Explicit --engine path overrides env and PATH
+    monkeypatch.setenv("STOCKFISH_PATH", "/env/stockfish")
+    ret3 = main(["analyze", "--pgn", "1. e4", "--engine", "/custom/stockfish", "--json"])
+    out3 = json.loads(capsys.readouterr().out)
+    assert ret3 == 0
+    assert out3["analyzed"] is True
+    assert seen_paths[-1] == "/custom/stockfish"
+
+    # 4. Omitting --engine with STOCKFISH_PATH unset does NOT auto-launch PATH stockfish
+    monkeypatch.delenv("STOCKFISH_PATH", raising=False)
+    count_before = len(seen_paths)
+    ret4 = main(["analyze", "--pgn", "1. e4", "--json"])
+    out4 = json.loads(capsys.readouterr().out)
+    assert ret4 == 0
+    assert out4["analyzed"] is False
+    assert len(seen_paths) == count_before
+
+
+def test_analyze_limit_fetches_evaluates_saves_and_skips_cached_games(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Fetch, evaluate, save, and cache-skip multiple Chess.com games via --limit."""
+    db_file = tmp_path / "batch.db"
+    seen_fetch: dict[str, object] = {}
+    engine_inits = 0
+    eval_calls = 0
+
+    pgns = [
+        '[White "Alice"]\n[Black "Bob"]\n[Date "2026.11.30"]\n[Link "https://chess.com/g/3"]\n\n1. e4 e5',
+        '[White "Alice"]\n[Black "Carol"]\n[Date "2026.11.29"]\n[Link "https://chess.com/g/2"]\n\n1. d4 d5',
+        '[White "Dave"]\n[Black "Alice"]\n[Date "2026.11.28"]\n[Link "https://chess.com/g/1"]\n\n1. c4 e5',
+    ]
+
+    # Pre-seed game 2 as already analyzed in SQLite
+    with Database(db_file) as db:
+        db.upsert_game(
+            AnalyzedGame(
+                game_id="https://chess.com/g/2",
+                white="Alice",
+                black="Carol",
+                date="2026.11.29",
+                eco="D00",
+                opening_name="Queen's Pawn Game",
+                result="*",
+                analyzed=True,
+                moves=[
+                    EvaluatedMove(
+                        ply=1,
+                        move_san="d4",
+                        move_uci="d2d4",
+                        fen_before="start",
+                        fen_after="after_d4",
+                        classification=MoveClassification.BEST,
+                    )
+                ],
+            )
+        )
+
+    class FakeClient:
+        def fetch_games(self, username: str, limit: int | None = None) -> list[str]:
+            seen_fetch["username"] = username
+            seen_fetch["limit"] = limit
+            return pgns[:limit] if limit is not None else pgns
+
+    class CountingEvaluator:
+        def __init__(self, engine_path: str, depth: int) -> None:
+            nonlocal engine_inits
+            engine_inits += 1
+
+        def __enter__(self) -> CountingEvaluator:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def evaluate_move(self, board: object, move: object) -> MoveEvaluation:
+            nonlocal eval_calls
+            eval_calls += 1
+            return MoveEvaluation(
+                score_cp=10,
+                score_mate=None,
+                wdl_win=0.35,
+                wdl_draw=0.55,
+                wdl_loss=0.10,
+                eval_expectation=0.625,
+                best_move_san="e4",
+                best_move_uci="e2e4",
+                classification=MoveClassification.BEST,
+                pv=[],
+            )
+
+    monkeypatch.setattr("chess_bot.cli.ChessComClient", FakeClient)
+    monkeypatch.setattr("chess_bot.cli.StockfishEvaluator", CountingEvaluator)
+
+    ret = main([
+        "analyze",
+        "--username", "Alice",
+        "--limit", "3",
+        "--engine", "mock-sf",
+        "--save",
+        "--db", str(db_file),
+        "--json",
+    ])
+    out = json.loads(capsys.readouterr().out)
+
+    assert ret == 0
+    assert seen_fetch == {"username": "Alice", "limit": 3}
+    assert isinstance(out, list)
+    assert len(out) == 3
+    assert out[0]["game_id"] == "https://chess.com/g/3"
+    assert out[0]["analyzed"] is True
+    assert "skipped" not in out[0]
+    assert out[1]["game_id"] == "https://chess.com/g/2"
+    assert out[1]["skipped"] is True
+    assert out[2]["game_id"] == "https://chess.com/g/1"
+    assert out[2]["analyzed"] is True
+    assert "skipped" not in out[2]
+    # Single engine session reused across the 2 non-cached games (2 plies each = 4 move evals)
+    assert engine_inits == 1
+    assert eval_calls == 4
+
+    with Database(db_file) as db:
+        assert db.count_games(analyzed_only=True) == 3
+
+    # Second run skips all 3 without starting the engine at all
+    ret2 = main([
+        "analyze",
+        "--username", "Alice",
+        "--limit", "3",
+        "--engine", "mock-sf",
+        "--save",
+        "--db", str(db_file),
+    ])
+    text_out = capsys.readouterr().out
+    assert ret2 == 0
+    assert engine_inits == 1
+    assert "Summary: 3 game(s) processed (0 analyzed, 3 skipped)" in text_out
+
+
+def test_analyze_limit_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Reject non-positive --limit and --game-id combined with multiple fetched games."""
+    ret_zero = main(["analyze", "--pgn", "1. e4", "--limit", "0"])
+    err_zero = capsys.readouterr().err
+    assert ret_zero == 1
+    assert "--limit must be a positive integer" in err_zero
+
+    class FakeClient:
+        def fetch_games(self, username: str, limit: int | None = None) -> list[str]:
+            return ['[White "A"]\n[Black "B"]\n\n1. e4', '[White "A"]\n[Black "C"]\n\n1. d4']
+
+    monkeypatch.setattr("chess_bot.cli.ChessComClient", FakeClient)
+    ret_gid = main(["analyze", "--username", "A", "--limit", "2", "--game-id", "single_id"])
+    err_gid = capsys.readouterr().err
+    assert ret_gid == 1
+    assert "--game-id cannot be used when analyzing multiple games" in err_gid
