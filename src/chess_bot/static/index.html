@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>chess-bot · Local Coach</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">♞</span>
+      <span class="brand-name">chess-bot</span>
+      <span class="brand-tag">Local Coach</span>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="Primary sections">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="analyze">Analyze</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="train">
+        Train (SM-2) <span id="due-badge" class="badge-pill hidden">0</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="profile">Profile</button>
+    </nav>
+
+    <div class="user-filter">
+      <label for="global-username" class="sr-only">Target username</label>
+      <input
+        id="global-username"
+        type="text"
+        placeholder="Your username (for [YOU])"
+        autocomplete="off"
+      />
+    </div>
+  </header>
+
+  <main class="main-shell">
+    <!-- ================= ANALYZE TAB ================= -->
+    <section id="tab-analyze" class="tab-panel active" role="tabpanel">
+      <div class="analyze-layout">
+        <!-- Left: Eval Bar + Board + Player Strips + Controls -->
+        <div class="board-column">
+          <div class="board-stage">
+            <div class="eval-bar" id="analyze-eval-bar" title="Position evaluation (White POV)">
+              <div class="eval-fill-white" id="analyze-eval-fill"></div>
+              <span class="eval-label top" id="analyze-eval-top"></span>
+              <span class="eval-label bottom" id="analyze-eval-bottom">0.0</span>
+            </div>
+
+            <div class="board-stack">
+              <div class="player-strip" id="top-player-strip">
+                <div class="player-identity">
+                  <div class="avatar black-avatar" id="top-avatar">♚</div>
+                  <div class="player-meta">
+                    <div class="player-name-row">
+                      <span class="player-name" id="top-player-name">Black</span>
+                      <span class="role-badge hidden" id="top-player-role"></span>
+                    </div>
+                    <div class="captured-row" id="top-captured"></div>
+                  </div>
+                </div>
+                <div class="clock-box" id="top-clock">--:--</div>
+              </div>
+
+              <div class="board-frame">
+                <div class="chessboard" id="analyze-board" aria-label="Analysis chessboard"></div>
+                <svg class="board-arrows" id="analyze-arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
+              </div>
+
+              <div class="player-strip" id="bottom-player-strip">
+                <div class="player-identity">
+                  <div class="avatar white-avatar" id="bottom-avatar">♔</div>
+                  <div class="player-meta">
+                    <div class="player-name-row">
+                      <span class="player-name" id="bottom-player-name">White</span>
+                      <span class="role-badge hidden" id="bottom-player-role"></span>
+                    </div>
+                    <div class="captured-row" id="bottom-captured"></div>
+                  </div>
+                </div>
+                <div class="clock-box active-clock" id="bottom-clock">--:--</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="board-controls">
+            <div class="nav-group">
+              <button class="icon-btn" id="btn-first" title="Start position (Home)">⏮</button>
+              <button class="icon-btn" id="btn-prev" title="Previous move (←)">◀</button>
+              <button class="icon-btn" id="btn-next" title="Next move (→)">▶</button>
+              <button class="icon-btn" id="btn-last" title="Final position (End)">⏭</button>
+            </div>
+            <div class="nav-group">
+              <button class="btn-secondary" id="btn-flip" title="Flip board (F)">⇅ Flip</button>
+              <label class="toggle-chip" title="Toggle played vs best move arrows">
+                <input type="checkbox" id="toggle-arrows" checked />
+                <span>Arrows</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Game Picker, Move Inspector, Chart, Move List, Opening Explorer -->
+        <aside class="side-column">
+          <div class="card">
+            <div class="card-header">
+              <label for="game-select" class="card-title">Stored Games</label>
+              <button class="btn-ghost" id="btn-refresh-games" title="Reload games">↻</button>
+            </div>
+            <select id="game-select" class="select-input">
+              <option value="">Loading games...</option>
+            </select>
+            <div class="game-meta-bar" id="game-meta-bar">
+              <span class="muted">Select a game to inspect moves and metrics.</span>
+            </div>
+          </div>
+
+          <div class="card" id="move-inspector-card">
+            <div class="card-header">
+              <span class="card-title" id="inspector-move-title">Start Position</span>
+              <span class="class-pill hidden" id="inspector-class-pill"></span>
+            </div>
+            <div class="inspector-metrics" id="inspector-metrics"></div>
+            <ul class="facts-list" id="inspector-facts">
+              <li class="muted">Use ← / → keys or click a move to inspect tactical facts.</li>
+            </ul>
+            <div class="pv-line hidden" id="inspector-pv"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">Eval &amp; Positional Entropy</span>
+              <span class="chart-legend">
+                <span class="legend-item"><i class="dot dot-eval"></i>Eval</span>
+                <span class="legend-item"><i class="dot dot-entropy"></i>Entropy H</span>
+              </span>
+            </div>
+            <div class="chart-wrap">
+              <svg id="eval-entropy-chart" viewBox="0 0 420 118" preserveAspectRatio="none"></svg>
+            </div>
+          </div>
+
+          <div class="card moves-card">
+            <div class="card-header">
+              <span class="card-title">Moves</span>
+              <span class="muted small" id="moves-count-label">0 plies</span>
+            </div>
+            <div class="moves-list" id="moves-list">
+              <div class="empty-state">No moves loaded.</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">Opening Explorer &amp; GM Models</span>
+              <div class="explorer-actions">
+                <select id="explorer-source" class="select-mini" aria-label="Explorer database">
+                  <option value="masters">Masters</option>
+                  <option value="lichess">Lichess</option>
+                </select>
+                <button class="btn-secondary btn-sm" id="btn-load-explorer">Inspect</button>
+              </div>
+            </div>
+            <div id="explorer-content" class="explorer-content">
+              <span class="muted small">Click Inspect to detect theory deviation and load GM model games (cached in SQLite).</span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================= TRAIN (SM-2) TAB ================= -->
+    <section id="tab-train" class="tab-panel" role="tabpanel">
+      <div class="train-layout">
+        <div class="board-column">
+          <div class="board-stack single-board">
+            <div class="player-strip compact">
+              <div class="player-identity">
+                <div class="avatar" id="train-side-avatar">♔</div>
+                <div class="player-meta">
+                  <span class="player-name" id="train-prompt-title">Find the best move</span>
+                  <span class="muted small" id="train-card-subtitle">Load due puzzles from SQLite</span>
+                </div>
+              </div>
+              <button class="btn-secondary btn-sm" id="btn-train-flip">⇅ Flip</button>
+            </div>
+
+            <div class="board-frame">
+              <div class="chessboard" id="train-board" aria-label="SM-2 training chessboard"></div>
+              <svg class="board-arrows" id="train-arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
+            </div>
+          </div>
+        </div>
+
+        <aside class="side-column">
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">SM-2 Deck Progress</span>
+              <button class="btn-ghost" id="btn-refresh-train" title="Reload due cards">↻</button>
+            </div>
+            <div class="stat-grid" id="train-stats-grid">
+              <div class="stat-tile"><span class="stat-value" id="stat-due">0</span><span class="stat-label">Due</span></div>
+              <div class="stat-tile"><span class="stat-value" id="stat-total">0</span><span class="stat-label">Total</span></div>
+              <div class="stat-tile"><span class="stat-value" id="stat-mastered">0</span><span class="stat-label">Mastered</span></div>
+              <div class="stat-tile"><span class="stat-value" id="stat-ef">—</span><span class="stat-label">Avg EF</span></div>
+            </div>
+          </div>
+
+          <div class="card" id="train-card-panel">
+            <div class="card-header">
+              <span class="card-title" id="train-card-id">No due puzzles</span>
+              <span class="class-pill hidden" id="train-class-pill"></span>
+            </div>
+
+            <div class="train-context" id="train-context">
+              <p class="muted">Run <code>chess-bot train sync</code> to generate blunder cards from analyzed games.</p>
+            </div>
+
+            <div class="train-input-row">
+              <input id="train-move-input" type="text" placeholder="Click squares or type move (e.g. Qxf7#)" autocomplete="off" />
+              <button class="btn-primary" id="btn-train-check">Check</button>
+              <button class="btn-secondary" id="btn-train-reveal">Reveal</button>
+            </div>
+
+            <div id="train-feedback" class="feedback-banner hidden"></div>
+
+            <div class="sm2-rating-box">
+              <div class="small muted">Rate recall quality (SM-2):</div>
+              <div class="sm2-buttons" id="sm2-buttons">
+                <button class="sm2-btn q-fail" data-quality="0"><span>0</span><small>Blackout</small></button>
+                <button class="sm2-btn q-fail" data-quality="1"><span>1</span><small>Wrong</small></button>
+                <button class="sm2-btn q-fail" data-quality="2"><span>2</span><small>Close</small></button>
+                <button class="sm2-btn q-pass" data-quality="3"><span>3</span><small>Hard</small></button>
+                <button class="sm2-btn q-pass" data-quality="4"><span>4</span><small>Good</small></button>
+                <button class="sm2-btn q-pass" data-quality="5"><span>5</span><small>Perfect</small></button>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================= PROFILE TAB ================= -->
+    <section id="tab-profile" class="tab-panel" role="tabpanel">
+      <div class="profile-header-bar card">
+        <div>
+          <h2 class="section-title" id="profile-title">Statistical User Profile</h2>
+          <p class="muted small" id="profile-subtitle">Bayesian phase skill, panic thresholds, tilt streaks, and Elo leaks.</p>
+        </div>
+        <button class="btn-primary" id="btn-refresh-profile">Refresh Profile</button>
+      </div>
+
+      <div class="profile-grid">
+        <div class="card">
+          <div class="card-header"><span class="card-title">Tilt &amp; Fatigue Status</span></div>
+          <div id="profile-tilt-body" class="profile-body">Loading...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header"><span class="card-title">Panic Thresholds (Logistic)</span></div>
+          <div id="profile-panic-body" class="profile-body">Loading...</div>
+        </div>
+
+        <div class="card span-2">
+          <div class="card-header"><span class="card-title">Bayesian Phase Skill (95% Credible Intervals)</span></div>
+          <div id="profile-skills-body" class="profile-body">Loading...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header"><span class="card-title">Top Opening Elo Leaks</span></div>
+          <div id="profile-opening-leaks" class="profile-body">Loading...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header"><span class="card-title">Top Tactical Motif Leaks</span></div>
+          <div id="profile-tactical-leaks" class="profile-body">Loading...</div>
+        </div>
+
+        <div class="card span-2">
+          <div class="card-header"><span class="card-title">Study Recommendations</span></div>
+          <ul id="profile-recommendations" class="recs-list"></ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
