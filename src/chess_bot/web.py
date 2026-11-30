@@ -19,12 +19,18 @@ from typing import Any, Callable, Optional
 import chess
 import chess.pgn
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from chess_bot.cli import _evaluate_game_moves
+from chess_bot.coach import (
+    AICoach,
+    CoachBudgetExceededError,
+    CoachConfigError,
+    CoachError,
+)
 from chess_bot.database import DEFAULT_DB_PATH, Database
 from chess_bot.engine import StockfishEvaluator
 from chess_bot.explorer import (
@@ -75,6 +81,27 @@ class SyncGamesRequest(BaseModel):
     limit: int = Field(default=5, ge=1, le=50, description="Maximum recent games to fetch")
     depth: int = Field(default=12, ge=1, le=30, description="Stockfish search depth")
     multipv: int = Field(default=5, ge=1, le=10, description="Stockfish MultiPV lines")
+
+
+class CoachBudgetUpdateRequest(BaseModel):
+    """Request payload for updating editable AI Coach budget limits in SQLite."""
+
+    max_requests_per_day: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Maximum uncached AI Coach requests allowed per UTC day",
+    )
+    max_monthly_usd: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Maximum estimated monthly spend in USD",
+    )
+    max_output_tokens: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Maximum output tokens requested per AI Coach call",
+    )
 
 
 def _extract_moves_san(game: AnalyzedGame) -> list[str]:
@@ -467,6 +494,7 @@ def create_app(
     explorer_client_factory: Optional[Callable[[Database], LichessExplorerClient]] = None,
     chesscom_client_factory: Optional[Callable[[], ChessComClient]] = None,
     evaluator_factory: Optional[Callable[[int, int], Any]] = None,
+    coach_factory: Optional[Callable[[Database], AICoach]] = None,
 ) -> FastAPI:
     """Create and configure the local chess_bot FastAPI application.
 
@@ -479,6 +507,8 @@ def create_app(
             ``POST /api/sync`` (useful for offline tests).
         evaluator_factory: Optional factory ``(depth, multipv) -> evaluator_ctx`` for
             ``POST /api/sync`` (useful for offline tests).
+        coach_factory: Optional factory creating an ``AICoach`` bound to the request's
+            ``Database`` instance (useful for offline tests).
 
     Returns:
         Configured ``FastAPI`` application serving the SPA and JSON APIs.
@@ -498,6 +528,14 @@ def create_app(
         description="Local-first chess post-game analyzer, SM-2 blunder trainer, and profile dashboard.",
         version="0.1.0",
     )
+
+    @app.exception_handler(CoachBudgetExceededError)
+    def handle_coach_budget_exceeded(
+        _request: Request,
+        exc: CoachBudgetExceededError,
+    ) -> JSONResponse:
+        """Map AI Coach budget guard blocks to HTTP 429 with clean usage vs. limit JSON."""
+        return JSONResponse(status_code=429, content=exc.to_dict())
 
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -522,6 +560,11 @@ def create_app(
         if explorer_client_factory is not None:
             return explorer_client_factory(db)
         return LichessExplorerClient(cache=db)
+
+    def _make_coach(db: Database) -> AICoach:
+        if coach_factory is not None:
+            return coach_factory(db)
+        return AICoach(db=db)
 
     def _sync_snapshot() -> dict[str, Any]:
         with sync_lock:
@@ -870,6 +913,95 @@ def create_app(
             "black": game.black,
             "offline": False,
             **deviation.to_dict(),
+        }
+
+    @app.get("/api/coach/budget")
+    def get_coach_budget() -> dict[str, Any]:
+        """Return current AI Coach usage (today + month) and active editable limits."""
+        with _open_db() as db:
+            return db.get_coach_budget_status()
+
+    @app.post("/api/coach/budget")
+    def update_coach_budget(body: CoachBudgetUpdateRequest) -> dict[str, Any]:
+        """Validate and persist updated AI Coach budget limits in SQLite."""
+        if (
+            body.max_requests_per_day is None
+            and body.max_monthly_usd is None
+            and body.max_output_tokens is None
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Provide at least one limit field to update.",
+            )
+        with _open_db() as db:
+            try:
+                db.update_coach_budget_limits(
+                    max_requests_per_day=body.max_requests_per_day,
+                    max_monthly_usd=body.max_monthly_usd,
+                    max_output_tokens=body.max_output_tokens,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return db.get_coach_budget_status()
+
+    @app.post("/api/games/{game_id:path}/moves/{ply}/coach")
+    def coach_explain_move(game_id: str, ply: int) -> dict[str, Any]:
+        """Generate or retrieve a cached grounded AI Coach explanation for a single move."""
+        with _open_db() as db:
+            game = db.get_game(game_id)
+            if game is None:
+                raise HTTPException(status_code=404, detail=f"Game '{game_id}' not found")
+            target_move = next((m for m in game.moves if m.ply == ply), None)
+            if target_move is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Move at ply {ply} not found for game '{game_id}'",
+                )
+
+            with _make_coach(db) as coach:
+                try:
+                    result = coach.explain_move(target_move, game=game)
+                except CoachBudgetExceededError:
+                    raise
+                except CoachConfigError as exc:
+                    raise HTTPException(status_code=503, detail=str(exc)) from exc
+                except CoachError as exc:
+                    raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+            budget = db.get_coach_budget_status()
+
+        return {
+            "game_id": game.game_id,
+            "ply": target_move.ply,
+            "move_san": target_move.move_san,
+            **result.to_dict(),
+            "budget": budget,
+        }
+
+    @app.post("/api/games/{game_id:path}/coach")
+    def coach_explain_game(game_id: str) -> dict[str, Any]:
+        """Generate or retrieve a cached grounded AI Coach summary for an analyzed game."""
+        with _open_db() as db:
+            game = db.get_game(game_id)
+            if game is None:
+                raise HTTPException(status_code=404, detail=f"Game '{game_id}' not found")
+
+            with _make_coach(db) as coach:
+                try:
+                    result = coach.explain_game(game)
+                except CoachBudgetExceededError:
+                    raise
+                except CoachConfigError as exc:
+                    raise HTTPException(status_code=503, detail=str(exc)) from exc
+                except CoachError as exc:
+                    raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+            budget = db.get_coach_budget_status()
+
+        return {
+            "game_id": game.game_id,
+            **result.to_dict(),
+            "budget": budget,
         }
 
     @app.get("/api/games/{game_id:path}")

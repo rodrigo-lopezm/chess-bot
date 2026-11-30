@@ -179,6 +179,10 @@ def test_static_root_and_assets(seeded_db: Path) -> None:
     assert "filter-time-class" in resp.text
     assert "filter-date-from" in resp.text
     assert "btn-clear-game-filters" in resp.text
+    assert "btn-coach-budget" in resp.text
+    assert "coach-budget-popover" in resp.text
+    assert "coach-budget-form" in resp.text
+    assert "btn-ask-coach" in resp.text
 
     fav = client.get("/favicon.ico")
     assert fav.status_code == 200
@@ -191,6 +195,8 @@ def test_static_root_and_assets(seeded_db: Path) -> None:
     assert ".cls-book" in css.text
     assert ".accuracy-pill" in css.text
     assert ".games-filter-bar" in css.text
+    assert ".budget-pill-btn" in css.text
+    assert ".budget-popover" in css.text
 
     js = client.get("/static/app.js")
     assert js.status_code == 200
@@ -203,6 +209,8 @@ def test_static_root_and_assets(seeded_db: Path) -> None:
     assert "startSyncGames" in js.text
     assert "renderTrainWhyBox" in js.text
     assert "setGameOutcomeFilter" in js.text
+    assert "loadCoachBudget" in js.text
+    assert "saveCoachBudget" in js.text
     assert "clearGameFilters" in js.text
 
 
@@ -903,6 +911,149 @@ def test_create_app_calls_load_dotenv_non_overriding(
     monkeypatch.setattr("chess_bot.web.load_dotenv", fake_load_dotenv)
     create_app(tmp_path / "env_check.db")
     assert calls == [{"override": False}]
+
+
+def test_coach_budget_get_and_post_validation(seeded_db: Path) -> None:
+    """GET/POST /api/coach/budget reads defaults, persists updates in SQLite, and rejects invalid inputs."""
+    client = TestClient(create_app(seeded_db))
+
+    # 1. Default limits & zero usage
+    initial = client.get("/api/coach/budget")
+    assert initial.status_code == 200
+    assert initial.json() == {
+        "requests_today": 0,
+        "monthly_cost_usd": 0.0,
+        "monthly_tokens": 0,
+        "max_requests_per_day": 30,
+        "max_monthly_usd": 1.0,
+        "max_output_tokens": 600,
+    }
+
+    # 2. Update limits via POST and confirm persistence across requests
+    updated = client.post(
+        "/api/coach/budget",
+        json={
+            "max_requests_per_day": 12,
+            "max_monthly_usd": 0.75,
+            "max_output_tokens": 400,
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.json() == {
+        "requests_today": 0,
+        "monthly_cost_usd": 0.0,
+        "monthly_tokens": 0,
+        "max_requests_per_day": 12,
+        "max_monthly_usd": 0.75,
+        "max_output_tokens": 400,
+    }
+
+    reread = client.get("/api/coach/budget")
+    assert reread.status_code == 200
+    assert reread.json()["max_requests_per_day"] == 12
+    assert reread.json()["max_monthly_usd"] == 0.75
+    assert reread.json()["max_output_tokens"] == 400
+
+    # 3. Reject negative numbers (HTTP 422) and empty updates (HTTP 400)
+    assert client.post("/api/coach/budget", json={"max_requests_per_day": -1}).status_code == 422
+    assert client.post("/api/coach/budget", json={"max_monthly_usd": -0.5}).status_code == 422
+    assert client.post("/api/coach/budget", json={"max_output_tokens": -10}).status_code == 422
+    assert client.post("/api/coach/budget", json={}).status_code == 400
+
+
+def test_coach_endpoint_logs_usage_bypasses_cache_and_returns_429_on_budget_cap(
+    seeded_db: Path,
+) -> None:
+    """Coach endpoint records usage, serves cache hits at $0, and maps budget caps to HTTP 429."""
+    from chess_bot.coach import AICoach
+
+    network_calls = 0
+
+    def mock_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal network_calls
+        network_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "Develop Nc6 instead of weakening the kingside with f6."}
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 500,
+                    "candidatesTokenCount": 100,
+                },
+            },
+        )
+
+    def make_test_coach(db: Database) -> AICoach:
+        return AICoach(
+            db=db,
+            provider="gemini",
+            model="gemini-2.0-flash",
+            api_key="test-key",
+            client=httpx.Client(transport=httpx.MockTransport(mock_handler)),
+        )
+
+    client = TestClient(create_app(seeded_db, coach_factory=make_test_coach))
+    encoded_game_id = quote(URL_GAME_ID, safe="")
+
+    # Set daily request cap to 1
+    assert client.post("/api/coach/budget", json={"max_requests_per_day": 1}).status_code == 200
+
+    # 1. First uncached call succeeds and logs usage
+    resp1 = client.post(f"/api/games/{encoded_game_id}/moves/4/coach")
+    assert resp1.status_code == 200
+    body1 = resp1.json()
+    assert body1["cached"] is False
+    assert body1["input_tokens"] == 500
+    assert body1["output_tokens"] == 100
+    assert body1["estimated_cost_usd"] > 0.0
+    assert body1["budget"]["requests_today"] == 1
+    assert body1["budget"]["monthly_tokens"] == 600
+    assert network_calls == 1
+
+    # 2. Repeat call on the same move hits coach_cache and bypasses the 1/1 daily limit
+    resp_cached = client.post(f"/api/games/{encoded_game_id}/moves/4/coach")
+    assert resp_cached.status_code == 200
+    body_cached = resp_cached.json()
+    assert body_cached["cached"] is True
+    assert body_cached["input_tokens"] == 0
+    assert body_cached["output_tokens"] == 0
+    assert body_cached["estimated_cost_usd"] == 0.0
+    assert body_cached["budget"]["requests_today"] == 1
+    assert network_calls == 1
+
+    # 3. Uncached call on a different move hits daily cap -> HTTP 429 with clean JSON
+    resp_blocked_daily = client.post(f"/api/games/{encoded_game_id}/moves/3/coach")
+    assert resp_blocked_daily.status_code == 429
+    err_daily = resp_blocked_daily.json()
+    assert err_daily["error"] == "coach_budget_exceeded"
+    assert err_daily["limit_type"] == "daily_requests"
+    assert "1/1" in err_daily["detail"]
+    assert network_calls == 1
+
+    # 4. Raise daily cap, set monthly USD cap to $0.00 -> HTTP 429 for monthly spend
+    assert (
+        client.post(
+            "/api/coach/budget",
+            json={"max_requests_per_day": 50, "max_monthly_usd": 0.0},
+        ).status_code
+        == 200
+    )
+    resp_blocked_monthly = client.post(f"/api/games/{encoded_game_id}/moves/3/coach")
+    assert resp_blocked_monthly.status_code == 429
+    err_monthly = resp_blocked_monthly.json()
+    assert err_monthly["error"] == "coach_budget_exceeded"
+    assert err_monthly["limit_type"] == "monthly_cost"
+    assert "$0.00" in err_monthly["detail"]
+    assert network_calls == 1
+
 
 
 

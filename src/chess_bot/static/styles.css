@@ -1514,6 +1514,192 @@ body {
   border-color: var(--accent-green);
 }
 
+/* ==================== AI COACH BUDGET INDICATOR & POPOVER ==================== */
+.coach-budget-wrap {
+  position: relative;
+}
+
+.budget-pill-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.budget-pill-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: #57534d;
+}
+
+.budget-pill-btn.budget-warn {
+  border-color: rgba(247, 198, 49, 0.55);
+  color: #f8de8b;
+}
+
+.budget-pill-btn.budget-exceeded {
+  border-color: rgba(250, 65, 45, 0.7);
+  background: rgba(250, 65, 45, 0.14);
+  color: #ffaaa0;
+}
+
+.budget-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-green);
+  flex-shrink: 0;
+}
+
+.budget-pill-btn.budget-warn .budget-dot {
+  background: var(--cls-inaccuracy);
+}
+
+.budget-pill-btn.budget-exceeded .budget-dot {
+  background: var(--cls-blunder);
+}
+
+.budget-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 310px;
+  z-index: 50;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
+  border: 1px solid #4c4842;
+}
+
+.budget-usage-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.budget-meter-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.budget-meter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.budget-tokens-row {
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.budget-meter-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+
+.budget-meter-fill {
+  height: 100%;
+  background: var(--accent-green);
+  transition: width 0.2s ease, background-color 0.2s ease;
+}
+
+.budget-meter-fill.warn {
+  background: var(--cls-inaccuracy);
+}
+
+.budget-meter-fill.exceeded {
+  background: var(--cls-blunder);
+}
+
+.budget-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.budget-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+/* Move Inspector AI Coach */
+.inspector-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.coach-explanation-box {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid rgba(129, 182, 76, 0.35);
+  font-size: 12.5px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.coach-explanation-box.coach-error {
+  border-color: rgba(250, 65, 45, 0.55);
+  background: rgba(250, 65, 45, 0.1);
+  color: #ffb0a6;
+}
+
+.coach-explanation-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.coach-explanation-badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.coach-explanation-text {
+  margin: 0;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+}
+
 /* ==================== RESPONSIVE ==================== */
 @media (max-width: 960px) {
   .analyze-layout,
@@ -1535,7 +1721,14 @@ body {
 
   .topbar-actions {
     width: 100%;
+    flex-wrap: wrap;
     justify-content: space-between;
+  }
+
+  .budget-popover {
+    left: 0;
+    right: auto;
+    width: min(310px, calc(100vw - 32px));
   }
 
   .user-filter {

@@ -28,6 +28,82 @@
     </nav>
 
     <div class="topbar-actions">
+      <div class="coach-budget-wrap" id="coach-budget-wrap">
+        <button
+          type="button"
+          class="budget-pill-btn"
+          id="btn-coach-budget"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          aria-controls="coach-budget-popover"
+          title="View AI Coach API usage and edit daily/monthly budget limits"
+        >
+          <span class="budget-dot" id="coach-budget-dot" aria-hidden="true"></span>
+          <span id="coach-budget-label">Coach: 0/30 · $0.00/$1.00</span>
+        </button>
+
+        <div
+          id="coach-budget-popover"
+          class="budget-popover card hidden"
+          role="dialog"
+          aria-labelledby="budget-popover-title"
+        >
+          <div class="card-header">
+            <span class="card-title" id="budget-popover-title">AI Coach Budget Guard</span>
+            <button type="button" class="btn-ghost" id="btn-close-budget-popover" aria-label="Close">✕</button>
+          </div>
+
+          <div class="budget-usage-summary">
+            <div class="budget-meter-block">
+              <div class="budget-meter-row">
+                <span class="small muted">Today's Requests</span>
+                <strong class="mono small" id="budget-usage-daily">0 / 30</strong>
+              </div>
+              <div class="budget-meter-track">
+                <div class="budget-meter-fill" id="budget-bar-daily" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <div class="budget-meter-block">
+              <div class="budget-meter-row">
+                <span class="small muted">Monthly Spend</span>
+                <strong class="mono small" id="budget-usage-monthly">$0.00 / $1.00</strong>
+              </div>
+              <div class="budget-meter-track">
+                <div class="budget-meter-fill" id="budget-bar-monthly" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <div class="budget-meter-row budget-tokens-row">
+              <span class="small muted">Monthly Tokens</span>
+              <strong class="mono small" id="budget-usage-tokens">0</strong>
+            </div>
+          </div>
+
+          <form id="coach-budget-form" class="budget-form" novalidate>
+            <label class="form-field">
+              <span>Max Requests / Day</span>
+              <input id="budget-max-requests" type="number" min="0" step="1" value="30" required />
+            </label>
+            <label class="form-field">
+              <span>Max Monthly Spend (USD)</span>
+              <input id="budget-max-monthly-usd" type="number" min="0" step="0.05" value="1.00" required />
+            </label>
+            <label class="form-field">
+              <span>Max Output Tokens / Call</span>
+              <input id="budget-max-output-tokens" type="number" min="0" step="50" value="600" required />
+            </label>
+
+            <div id="budget-feedback" class="feedback-banner hidden"></div>
+
+            <div class="budget-form-footer">
+              <span class="muted small">Cached answers cost $0 &amp; bypass caps.</span>
+              <button type="submit" class="btn-primary btn-sm" id="btn-save-coach-budget">Save Limits</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
       <div class="user-filter">
         <label for="global-username" class="sr-only">Target username</label>
         <input
@@ -168,13 +244,24 @@
           <div class="card" id="move-inspector-card">
             <div class="card-header">
               <span class="card-title" id="inspector-move-title">Start Position</span>
-              <span class="class-pill hidden" id="inspector-class-pill"></span>
+              <div class="inspector-header-right">
+                <span class="class-pill hidden" id="inspector-class-pill"></span>
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm hidden"
+                  id="btn-ask-coach"
+                  title="Generate a grounded AI Coach explanation for this move"
+                >
+                  ✦ Ask Coach
+                </button>
+              </div>
             </div>
             <div class="inspector-metrics" id="inspector-metrics"></div>
             <ul class="facts-list" id="inspector-facts">
               <li class="muted">Use ← / → keys or click a move to inspect tactical facts.</li>
             </ul>
             <div class="pv-line hidden" id="inspector-pv"></div>
+            <div class="coach-explanation-box hidden" id="inspector-coach-box"></div>
           </div>
 
           <div class="card">

@@ -110,6 +110,9 @@
 
     profileData: null,
     syncPollTimer: null,
+    coachBudget: null,
+    coachBudgetOpen: false,
+    coachMoveCache: {},
   };
 
   /* ==================== DOM HELPERS ==================== */
@@ -617,6 +620,8 @@
   function renderMoveInspector(move) {
     const titleEl = $("inspector-move-title");
     const pillEl = $("inspector-class-pill");
+    const askCoachBtn = $("btn-ask-coach");
+    const coachBoxEl = $("inspector-coach-box");
     const metricsEl = $("inspector-metrics");
     const factsEl = $("inspector-facts");
     const pvEl = $("inspector-pv");
@@ -624,12 +629,23 @@
     if (!move) {
       titleEl.textContent = "Start Position";
       pillEl.className = "class-pill hidden";
+      if (askCoachBtn) askCoachBtn.classList.add("hidden");
+      if (coachBoxEl) {
+        coachBoxEl.innerHTML = "";
+        coachBoxEl.className = "coach-explanation-box hidden";
+      }
       metricsEl.innerHTML = "";
       factsEl.innerHTML =
         '<li class="muted">Use ← / → keys or click a move to inspect tactical facts.</li>';
       pvEl.innerHTML = "";
       pvEl.className = "pv-line hidden";
       return;
+    }
+
+    if (askCoachBtn) {
+      askCoachBtn.classList.remove("hidden");
+      askCoachBtn.disabled = false;
+      askCoachBtn.textContent = "✦ Ask Coach";
     }
 
     const moverName = isWhiteMover(move)
@@ -715,6 +731,17 @@
     } else {
       pvEl.innerHTML = "";
       pvEl.className = "pv-line hidden";
+    }
+
+    if (coachBoxEl) {
+      const moveKey = state.currentGame ? `${state.currentGame.id}:${move.ply}` : "";
+      const cachedNote = moveKey ? state.coachMoveCache[moveKey] : null;
+      if (cachedNote) {
+        renderMoveCoachBox(cachedNote);
+      } else {
+        coachBoxEl.innerHTML = "";
+        coachBoxEl.className = "coach-explanation-box hidden";
+      }
     }
   }
 
@@ -1986,9 +2013,42 @@
     // Profile controls
     $("btn-refresh-profile").addEventListener("click", loadProfile);
 
+    // AI Coach Budget indicator & popover controls
+    const budgetBtn = $("btn-coach-budget");
+    if (budgetBtn) {
+      budgetBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleCoachBudgetPopover();
+      });
+    }
+    const closeBudgetBtn = $("btn-close-budget-popover");
+    if (closeBudgetBtn) {
+      closeBudgetBtn.addEventListener("click", () => toggleCoachBudgetPopover(false));
+    }
+    const budgetForm = $("coach-budget-form");
+    if (budgetForm) {
+      budgetForm.addEventListener("submit", saveCoachBudget);
+    }
+    const askCoachBtn = $("btn-ask-coach");
+    if (askCoachBtn) {
+      askCoachBtn.addEventListener("click", requestMoveCoachExplanation);
+    }
+    document.addEventListener("click", (e) => {
+      if (!state.coachBudgetOpen) return;
+      const wrap = $("coach-budget-wrap");
+      if (wrap && !wrap.contains(e.target)) {
+        toggleCoachBudgetPopover(false);
+      }
+    });
+
     // Keyboard navigation
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        if (state.coachBudgetOpen) {
+          e.preventDefault();
+          toggleCoachBudgetPopover(false);
+          return;
+        }
         const modal = $("sync-modal");
         if (modal && !modal.classList.contains("hidden")) {
           e.preventDefault();
@@ -2032,11 +2092,235 @@
     });
   }
 
+  /* ==================== AI COACH BUDGET & MOVE EXPLANATION ==================== */
+  function formatUsd(amount) {
+    const val = Number(amount || 0);
+    return `$${val.toFixed(2)}`;
+  }
+
+  function renderCoachBudget(syncInputs = false) {
+    const data = state.coachBudget;
+    if (!data) return;
+
+    const reqToday = Number(data.requests_today || 0);
+    const maxReq = Number(data.max_requests_per_day ?? 30);
+    const monthCost = Number(data.monthly_cost_usd || 0);
+    const maxMonth = Number(data.max_monthly_usd ?? 1.0);
+    const monthTokens = Number(data.monthly_tokens || 0);
+    const maxOut = Number(data.max_output_tokens ?? 600);
+
+    const labelEl = $("coach-budget-label");
+    if (labelEl) {
+      labelEl.textContent = `Coach: ${reqToday}/${maxReq} · ${formatUsd(monthCost)}/${formatUsd(maxMonth)}`;
+    }
+
+    const reqRatio = maxReq === 0 ? 1 : reqToday / maxReq;
+    const costRatio = maxMonth === 0 ? 1 : monthCost / maxMonth;
+    const worstRatio = Math.max(reqRatio, costRatio);
+
+    const pillBtn = $("btn-coach-budget");
+    if (pillBtn) {
+      pillBtn.classList.remove("budget-warn", "budget-exceeded");
+      if (reqToday >= maxReq || monthCost >= maxMonth) {
+        pillBtn.classList.add("budget-exceeded");
+      } else if (worstRatio >= 0.8) {
+        pillBtn.classList.add("budget-warn");
+      }
+    }
+
+    const dailyText = $("budget-usage-daily");
+    if (dailyText) dailyText.textContent = `${reqToday} / ${maxReq}`;
+    const dailyBar = $("budget-bar-daily");
+    if (dailyBar) {
+      const pct = Math.min(100, Math.round(reqRatio * 100));
+      dailyBar.style.width = `${pct}%`;
+      dailyBar.className = `budget-meter-fill${reqToday >= maxReq ? " exceeded" : reqRatio >= 0.8 ? " warn" : ""}`;
+    }
+
+    const monthlyText = $("budget-usage-monthly");
+    if (monthlyText) monthlyText.textContent = `${formatUsd(monthCost)} / ${formatUsd(maxMonth)}`;
+    const monthlyBar = $("budget-bar-monthly");
+    if (monthlyBar) {
+      const pct = Math.min(100, Math.round(costRatio * 100));
+      monthlyBar.style.width = `${pct}%`;
+      monthlyBar.className = `budget-meter-fill${monthCost >= maxMonth ? " exceeded" : costRatio >= 0.8 ? " warn" : ""}`;
+    }
+
+    const tokensEl = $("budget-usage-tokens");
+    if (tokensEl) tokensEl.textContent = monthTokens.toLocaleString();
+
+    if (syncInputs) {
+      const reqInput = $("budget-max-requests");
+      const usdInput = $("budget-max-monthly-usd");
+      const tokInput = $("budget-max-output-tokens");
+      if (reqInput) reqInput.value = String(maxReq);
+      if (usdInput) usdInput.value = maxMonth.toFixed(2);
+      if (tokInput) tokInput.value = String(maxOut);
+    }
+  }
+
+  async function loadCoachBudget(syncInputs = false) {
+    try {
+      const data = await apiJson("/api/coach/budget");
+      state.coachBudget = data;
+      renderCoachBudget(syncInputs);
+    } catch {
+      // Keep default label if endpoint unavailable
+    }
+  }
+
+  function toggleCoachBudgetPopover(forceOpen) {
+    const popover = $("coach-budget-popover");
+    const btn = $("btn-coach-budget");
+    const feedback = $("budget-feedback");
+    if (!popover || !btn) return;
+
+    const nextOpen = typeof forceOpen === "boolean" ? forceOpen : !state.coachBudgetOpen;
+    state.coachBudgetOpen = nextOpen;
+    popover.classList.toggle("hidden", !nextOpen);
+    btn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+
+    if (nextOpen) {
+      if (feedback) {
+        feedback.textContent = "";
+        feedback.className = "feedback-banner hidden";
+      }
+      renderCoachBudget(true);
+      loadCoachBudget(true);
+    }
+  }
+
+  async function saveCoachBudget(event) {
+    event.preventDefault();
+    const feedback = $("budget-feedback");
+    const saveBtn = $("btn-save-coach-budget");
+
+    const maxRequests = Number($("budget-max-requests")?.value);
+    const maxMonthlyUsd = Number($("budget-max-monthly-usd")?.value);
+    const maxOutputTokens = Number($("budget-max-output-tokens")?.value);
+
+    if (
+      !Number.isInteger(maxRequests) ||
+      maxRequests < 0 ||
+      !Number.isFinite(maxMonthlyUsd) ||
+      maxMonthlyUsd < 0 ||
+      !Number.isInteger(maxOutputTokens) ||
+      maxOutputTokens < 0
+    ) {
+      if (feedback) {
+        feedback.textContent = "All limits must be valid non-negative numbers.";
+        feedback.className = "feedback-banner err";
+      }
+      return;
+    }
+
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const updated = await apiJson("/api/coach/budget", {
+        method: "POST",
+        body: JSON.stringify({
+          max_requests_per_day: maxRequests,
+          max_monthly_usd: maxMonthlyUsd,
+          max_output_tokens: maxOutputTokens,
+        }),
+      });
+      state.coachBudget = updated;
+      renderCoachBudget(true);
+      if (feedback) {
+        feedback.textContent = "Budget limits saved.";
+        feedback.className = "feedback-banner ok";
+      }
+    } catch (err) {
+      if (feedback) {
+        feedback.textContent = err.message || "Failed to update budget limits.";
+        feedback.className = "feedback-banner err";
+      }
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  }
+
+  function renderMoveCoachBox(note) {
+    const coachBoxEl = $("inspector-coach-box");
+    if (!coachBoxEl) return;
+
+    if (note.error) {
+      coachBoxEl.className = "coach-explanation-box coach-error";
+      coachBoxEl.innerHTML = `
+        <div class="coach-explanation-header">
+          <strong>AI Coach Blocked</strong>
+        </div>
+        <p class="coach-explanation-text">${escapeHtml(note.error)}</p>
+      `;
+      return;
+    }
+
+    const metaBadge = note.cached
+      ? "Cached · $0.00"
+      : `${Number(note.input_tokens || 0) + Number(note.output_tokens || 0)} tok · $${Number(
+          note.estimated_cost_usd || 0
+        ).toFixed(4)}`;
+
+    coachBoxEl.className = "coach-explanation-box";
+    coachBoxEl.innerHTML = `
+      <div class="coach-explanation-header">
+        <strong>AI Coach (${escapeHtml(note.model || note.provider || "LLM")})</strong>
+        <span class="coach-explanation-badge">${escapeHtml(metaBadge)}</span>
+      </div>
+      <p class="coach-explanation-text">${escapeHtml(note.explanation || "")}</p>
+    `;
+  }
+
+  async function requestMoveCoachExplanation() {
+    const game = state.currentGame;
+    const moves = game?.moves || [];
+    const move = state.plyIndex > 0 ? moves[state.plyIndex - 1] : null;
+    if (!game || !move) return;
+
+    const btn = $("btn-ask-coach");
+    const coachBoxEl = $("inspector-coach-box");
+    const moveKey = `${game.id}:${move.ply}`;
+
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Thinking...";
+    }
+    if (coachBoxEl) {
+      coachBoxEl.className = "coach-explanation-box";
+      coachBoxEl.innerHTML = '<span class="muted small">Consulting grounded AI Coach...</span>';
+    }
+
+    try {
+      const data = await apiJson(
+        `/api/games/${encodeURIComponent(game.id)}/moves/${encodeURIComponent(move.ply)}/coach`,
+        { method: "POST" }
+      );
+      state.coachMoveCache[moveKey] = data;
+      if (data.budget) {
+        state.coachBudget = data.budget;
+        renderCoachBudget(false);
+      } else {
+        loadCoachBudget(false);
+      }
+      renderMoveCoachBox(data);
+    } catch (err) {
+      const errNote = { error: err.message || "AI Coach request failed." };
+      renderMoveCoachBox(errNote);
+      loadCoachBudget(false);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "✦ Ask Coach";
+      }
+    }
+  }
+
   /* ==================== BOOTSTRAP ==================== */
   async function init() {
     bindEvents();
     renderBoard($("analyze-board"), START_FEN, { flipped: false });
     renderBoard($("train-board"), START_FEN, { flipped: false });
+    loadCoachBudget(true);
     await loadGamesList();
     // Quietly fetch due count so the SM-2 badge populates immediately
     try {
