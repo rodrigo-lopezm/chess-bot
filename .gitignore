@@ -1,0 +1,50 @@
+# Entornos virtuales
+.venv/
+venv/
+env/
+
+# Caché y compilados de Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+
+# PyCharm / JetBrains IDE
+.idea/
+
+# Variables de entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Tests y cobertura
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Caché de herramientas / linters
+.ruff_cache/
+.mypy_cache/
+
+# Archivos del sistema (Windows / macOS / WSL)
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
+
+# IA
+skills/
+AGENTS.md
+.agents/
+scripts/
+
+# Base de datos
+*.db
+*.sqlite*
+data/*.db
+data/*.sqlite*
+data/*.pgn
