@@ -11,9 +11,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from chess_bot.database import Database
+from chess_bot.engine import MoveEvaluation
 from chess_bot.explorer import LichessExplorerClient
 from chess_bot.models import AnalyzedGame, EvaluatedMove, MoveClassification
-from chess_bot.trainer import SpacedRepetitionTrainer
+from chess_bot.trainer import ReviewCard, SpacedRepetitionTrainer
 from chess_bot.web import create_app
 
 
@@ -161,7 +162,7 @@ def seeded_db(tmp_path: Path) -> Path:
 
 
 def test_static_root_and_assets(seeded_db: Path) -> None:
-    """GET / serves the SPA HTML and /static serves CSS and JS assets."""
+    """GET / serves the SPA HTML, /favicon.ico returns SVG 200, and /static serves CSS/JS."""
     app = create_app(seeded_db)
     client = TestClient(app)
 
@@ -170,11 +171,21 @@ def test_static_root_and_assets(seeded_db: Path) -> None:
     assert "text/html" in resp.headers["content-type"]
     assert "chess-bot" in resp.text
     assert "Train (SM-2)" in resp.text
+    assert 'rel="icon"' in resp.text
+    assert "btn-open-sync" in resp.text
+    assert "btn-next-mistake" in resp.text
+    assert "train-why-box" in resp.text
+
+    fav = client.get("/favicon.ico")
+    assert fav.status_code == 200
+    assert "image/svg+xml" in fav.headers["content-type"]
+    assert "<svg" in fav.text
 
     css = client.get("/static/styles.css")
     assert css.status_code == 200
     assert "--sq-dark" in css.text
     assert ".cls-book" in css.text
+    assert ".accuracy-pill" in css.text
 
     js = client.get("/static/app.js")
     assert js.status_code == 200
@@ -182,10 +193,14 @@ def test_static_root_and_assets(seeded_db: Path) -> None:
     assert "isKnightJump" in js.text
     assert "BOOK_ICON_SVG" in js.text
     assert "cls-book" in js.text
+    assert "clampedHigh" in js.text
+    assert "jumpToNextMistake" in js.text
+    assert "startSyncGames" in js.text
+    assert "renderTrainWhyBox" in js.text
 
 
 def test_list_games_and_get_game_detail(seeded_db: Path) -> None:
-    """GET /api/games and GET /api/games/{game_id} return expected schema & 404 on missing."""
+    """GET /api/games and GET /api/games/{game_id} return expected schema, accuracies, PV steps, & 404."""
     app = create_app(seeded_db)
     client = TestClient(app)
 
@@ -209,6 +224,9 @@ def test_list_games_and_get_game_detail(seeded_db: Path) -> None:
     assert detail["total_plies"] == 4
     assert detail["out_of_book_ply"] == 4
     assert detail["last_book_ply"] == 3
+    assert detail["white_accuracy"] is not None
+    assert detail["black_accuracy"] is not None
+    assert 0.0 <= detail["black_accuracy"] < detail["white_accuracy"] <= 100.0
     assert len(detail["moves"]) == 4
     assert [m["classification"] for m in detail["moves"][:3]] == ["Book", "Book", "Book"]
 
@@ -226,6 +244,8 @@ def test_list_games_and_get_game_detail(seeded_db: Path) -> None:
         "best_move",
         "best_move_uci",
         "pv",
+        "pv_steps",
+        "pv_kind",
         "clock_seconds",
         "time_pressure",
         "positional_entropy",
@@ -239,6 +259,11 @@ def test_list_games_and_get_game_detail(seeded_db: Path) -> None:
     assert blunder["win_prob_loss"] == pytest.approx(0.33, abs=0.02)
     assert blunder["time_anomaly"] == "impulsive"
     assert blunder["tactical_facts"] == ["Weakens kingside diagonal; allows Nxe5"]
+    assert blunder["pv_kind"] == "best"
+    assert [s["san"] for s in blunder["pv_steps"]] == ["Nc6", "Bb5", "a6"]
+    for step in blunder["pv_steps"]:
+        # Each PV step carries a legal python-chess FEN
+        assert chess.Board(step["fen"]).is_valid()
 
     # Missing game returns 404
     missing = client.get("/api/games/does-not-exist")
@@ -404,6 +429,16 @@ def test_train_due_check_and_review_workflow(seeded_db: Path) -> None:
     assert card["played_move"] == "f6"
     assert card["best_move"] == "Nc6"
     assert card["tactical_facts"] == ["Weakens kingside diagonal; allows Nxe5"]
+    assert card["win_prob_loss"] == pytest.approx(0.33, abs=0.02)
+    assert card["eval_after_played"]["score_cp"] == -380
+    assert card["eval_after_played"]["formatted"] == "-3.8"
+    assert card["eval_best"]["score_cp"] == -30
+    assert card["eval_best"]["formatted"] == "-0.3"
+    assert card["pv"] == ["Nc6", "Bb5", "a6"]
+    assert card["pv_kind"] == "best"
+    assert [s["san"] for s in card["pv_steps"]] == ["Nc6", "Bb5", "a6"]
+    assert card["best_step"]["san"] == "Nc6"
+    assert chess.Board(card["best_step"]["fen"]).is_valid()
     assert card["repetitions"] == 0
     assert card["interval_days"] == 0
     assert "next_review_at" in card
@@ -538,4 +573,178 @@ def test_game_detail_book_edge_cases(tmp_path: Path) -> None:
     data_blunder = resp_blunder.json()
     assert data_blunder["out_of_book_ply"] is None
     assert [m["classification"] for m in data_blunder["moves"]] == ["Book", "Blunder"]
+
+
+def test_sync_games_endpoint_and_status(tmp_path: Path) -> None:
+    """POST /api/sync analyzes uncached games, skips analyzed ones, syncs/prunes SM-2 cards, and reports errors."""
+    db_path = tmp_path / "sync_test.db"
+    cached_id = "https://www.chess.com/game/live/1001"
+    new_id = "https://www.chess.com/game/live/1002"
+
+    cached_pgn = (
+        f'[White "Alice"]\n[Black "Bob"]\n[Date "2026.03.10"]\n'
+        f'[Result "1-0"]\n[TimeControl "300"]\n[Link "{cached_id}"]\n\n'
+        "1. e4 e5 1-0\n"
+    )
+    new_pgn = (
+        f'[White "Alice"]\n[Black "Carol"]\n[Date "2026.03.11"]\n'
+        f'[Result "0-1"]\n[TimeControl "300"]\n[Link "{new_id}"]\n\n'
+        "1. e4 e5 2. Nf3 f6 3. a3 Nc6 0-1\n"
+    )
+
+    # Seed 1 pre-analyzed game + 1 stale non-qualifying SM-2 card
+    with Database(str(db_path)) as db:
+        db.save_game(
+            AnalyzedGame(
+                game_id=cached_id,
+                white="Alice",
+                black="Bob",
+                date="2026.03.10",
+                result="1-0",
+                time_control="300",
+                analyzed=True,
+                moves=[],
+            )
+        )
+        stale = ReviewCard(
+            card_id=f"{cached_id}:ply:1",
+            game_id=cached_id,
+            ply=1,
+            fen=chess.STARTING_FEN,
+            played_move_uci="e2e4",
+            played_move_san="e4",
+            best_move_uci="d2d4",
+            best_move_san="d4",
+            classification="Book",
+        )
+        db.upsert_puzzle_card(stale.to_dict())
+
+    eval_calls: list[str] = []
+
+    class FakeChessComClient:
+        def fetch_games(self, username: str, limit: int = 5) -> list[str]:
+            assert username == "Alice"
+            assert limit == 5
+            return [cached_pgn, new_pgn]
+
+    class FakeEvaluator:
+        def __init__(self, depth: int, multipv: int) -> None:
+            self.depth = depth
+            self.multipv = multipv
+
+        def __enter__(self) -> FakeEvaluator:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def evaluate_move(self, board: chess.Board, move: chess.Move) -> MoveEvaluation:
+            uci = move.uci()
+            eval_calls.append(uci)
+            # Ply 5 (Alice plays a3 instead of Nxe5 after 2...f6) is a clear Blunder
+            if uci == "a2a3":
+                best_uci = "f3e5"
+                best_san = board.san(chess.Move.from_uci(best_uci))
+                return MoveEvaluation(
+                    score_cp=-150,
+                    score_mate=None,
+                    wdl_win=0.15,
+                    wdl_draw=0.20,
+                    wdl_loss=0.65,
+                    eval_expectation=0.25,
+                    best_move_san=best_san,
+                    best_move_uci=best_uci,
+                    classification=MoveClassification.BLUNDER,
+                    pv=["fxe5"],
+                    multipv_expectations=[0.85, 0.25],
+                )
+            # Black's 2...f6 leaves Alice with strong expectation before ply 5
+            if uci == "f7f6":
+                best_uci = "b8c6"
+                best_san = board.san(chess.Move.from_uci(best_uci))
+                return MoveEvaluation(
+                    score_cp=-300,
+                    score_mate=None,
+                    wdl_win=0.10,
+                    wdl_draw=0.10,
+                    wdl_loss=0.80,
+                    eval_expectation=0.15,
+                    best_move_san=best_san,
+                    best_move_uci=best_uci,
+                    classification=MoveClassification.BLUNDER,
+                    pv=["Nxe5"],
+                    multipv_expectations=[0.48, 0.15],
+                )
+            san = board.san(move)
+            return MoveEvaluation(
+                score_cp=15,
+                score_mate=None,
+                wdl_win=0.40,
+                wdl_draw=0.20,
+                wdl_loss=0.40,
+                eval_expectation=0.50,
+                best_move_san=san,
+                best_move_uci=uci,
+                classification=MoveClassification.BEST,
+                pv=[],
+                multipv_expectations=[0.50, 0.48],
+            )
+
+    app = create_app(
+        db_path,
+        chesscom_client_factory=FakeChessComClient,
+        evaluator_factory=lambda depth, multipv: FakeEvaluator(depth, multipv),
+    )
+    client = TestClient(app)
+
+    # Missing username returns 400
+    bad_req = client.post("/api/sync", json={"limit": 5})
+    assert bad_req.status_code == 400
+
+    # Valid sync triggers background evaluation & SM-2 card sync/pruning
+    sync_resp = client.post(
+        "/api/sync",
+        json={"username": "Alice", "limit": 5, "depth": 10, "multipv": 3},
+    )
+    assert sync_resp.status_code == 200
+    assert sync_resp.json()["status"] == "started"
+
+    status_resp = client.get("/api/sync/status")
+    assert status_resp.status_code == 200
+    status = status_resp.json()
+    assert status["running"] is False
+    assert status["total"] == 2
+    assert status["completed"] == 2
+    assert status["analyzed"] == 1
+    assert status["skipped"] == 1
+    assert status["synced_cards"] == 1
+    assert status["pruned_cards"] == 1
+    assert status["last_error"] is None
+
+    # Only the 6 moves of new_pgn were evaluated (cached_pgn was skipped)
+    assert len(eval_calls) == 6
+
+    # Verify newly synced blunder card is available in /api/train/due and stale card was pruned
+    due = client.get("/api/train/due").json()
+    assert due["stats"]["total_cards"] == 1
+    assert due["cards"][0]["card_id"] == f"{new_id}:ply:5"
+    assert due["cards"][0]["best_move"] == "Nxe5"
+
+    # Error path captures failure cleanly in last_error
+    class BrokenClient:
+        def fetch_games(self, username: str, limit: int = 5) -> list[str]:
+            raise RuntimeError("Chess.com API unavailable")
+
+    err_app = create_app(
+        db_path,
+        chesscom_client_factory=BrokenClient,
+        evaluator_factory=lambda depth, multipv: FakeEvaluator(depth, multipv),
+    )
+    err_client = TestClient(err_app)
+    err_start = err_client.post("/api/sync", json={"username": "Alice", "limit": 2})
+    assert err_start.status_code == 200
+    err_status = err_client.get("/api/sync/status").json()
+    assert err_status["running"] is False
+    assert err_status["last_error"] == "Chess.com API unavailable"
+
 

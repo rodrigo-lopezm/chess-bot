@@ -88,16 +88,21 @@
     analyzeFlipped: false,
     manualFlip: false,
     showArrows: true,
+    movesFilter: "all", // "all" | "mistakes"
+    pvPreview: null, // { stepIdx, fen, uci, san, label } | null
 
     trainCards: [],
     trainStats: null,
     trainIndex: 0,
     trainFlipped: false,
     trainSelectedSquare: null,
+    trainSolved: false,
     trainRevealed: false,
     trainLastArrows: [],
+    trainPvPreview: null, // { fen, uci, label, chipKey } | null
 
     profileData: null,
+    syncPollTimer: null,
   };
 
   /* ==================== DOM HELPERS ==================== */
@@ -528,18 +533,22 @@
     }
 
     const topIsWhite = state.analyzeFlipped;
+    const whiteAcc = game ? game.white_accuracy : null;
+    const blackAcc = game ? game.black_accuracy : null;
     const sides = [
       {
         prefix: "top",
         color: topIsWhite ? "w" : "b",
         name: topIsWhite ? whiteName : blackName,
         clock: topIsWhite ? whiteClock : blackClock,
+        accuracy: topIsWhite ? whiteAcc : blackAcc,
       },
       {
         prefix: "bottom",
         color: topIsWhite ? "b" : "w",
         name: topIsWhite ? blackName : whiteName,
         clock: topIsWhite ? blackClock : whiteClock,
+        accuracy: topIsWhite ? blackAcc : whiteAcc,
       },
     ];
 
@@ -547,6 +556,7 @@
       const avatar = $(`${side.prefix}-avatar`);
       const nameEl = $(`${side.prefix}-player-name`);
       const roleEl = $(`${side.prefix}-player-role`);
+      const accEl = $(`${side.prefix}-player-accuracy`);
       const capturedEl = $(`${side.prefix}-captured`);
       const clockEl = $(`${side.prefix}-clock`);
 
@@ -565,6 +575,18 @@
         roleEl.className = "role-badge hidden";
       }
 
+      if (accEl) {
+        if (side.accuracy !== null && side.accuracy !== undefined) {
+          const val = Number(side.accuracy);
+          const tierCls = val < 65 ? " acc-low" : val < 80 ? " acc-mid" : "";
+          accEl.textContent = `${val.toFixed(1)}%`;
+          accEl.className = `accuracy-pill${tierCls}`;
+        } else {
+          accEl.textContent = "";
+          accEl.className = "accuracy-pill hidden";
+        }
+      }
+
       const piecesHtml = material.capturedBy[side.color].join("");
       const adv = side.color === "w" ? material.whiteAdvantage : -material.whiteAdvantage;
       const advHtml = adv > 0 ? `<span class="captured-adv">+${adv}</span>` : "";
@@ -577,6 +599,12 @@
         clockEl.classList.add("low-clock");
       }
     }
+  }
+
+  function clearPvPreview() {
+    if (!state.pvPreview) return;
+    state.pvPreview = null;
+    updateAnalyzeView();
   }
 
   function renderMoveInspector(move) {
@@ -592,6 +620,7 @@
       metricsEl.innerHTML = "";
       factsEl.innerHTML =
         '<li class="muted">Use ← / → keys or click a move to inspect tactical facts.</li>';
+      pvEl.innerHTML = "";
       pvEl.className = "pv-line hidden";
       return;
     }
@@ -646,10 +675,38 @@
       factsEl.innerHTML = '<li class="muted">No tactical alerts flagged on this ply.</li>';
     }
 
-    if (move.pv && move.pv.length > 0) {
+    const pvSteps = Array.isArray(move.pv_steps) ? move.pv_steps : [];
+    if (pvSteps.length > 0) {
+      const pvLabel = move.pv_kind === "best" ? "Best PV:" : "PV:";
+      pvEl.innerHTML = `<span class="pv-label">${pvLabel}</span>`;
+      pvSteps.slice(0, 8).forEach((step, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `pv-chip${state.pvPreview && state.pvPreview.stepIdx === idx ? " active" : ""}`;
+        btn.textContent = step.san;
+        btn.title = `Preview ${step.san} on board`;
+        btn.addEventListener("click", () => {
+          const lineSoFar = pvSteps
+            .slice(0, idx + 1)
+            .map((s) => s.san)
+            .join(" ");
+          state.pvPreview = {
+            stepIdx: idx,
+            fen: step.fen,
+            uci: step.uci,
+            san: step.san,
+            label: `Previewing PV: ${lineSoFar}`,
+          };
+          updateAnalyzeView();
+        });
+        pvEl.appendChild(btn);
+      });
+      pvEl.className = "pv-line";
+    } else if (move.pv && move.pv.length > 0) {
       pvEl.textContent = `PV: ${move.pv.slice(0, 8).join(" ")}`;
       pvEl.className = "pv-line";
     } else {
+      pvEl.innerHTML = "";
       pvEl.className = "pv-line hidden";
     }
   }
@@ -741,20 +798,79 @@
     `;
   }
 
+  function isMistakeMove(move) {
+    if (!move) return false;
+    if (["Blunder", "Mistake", "Inaccuracy"].includes(move.classification)) {
+      return true;
+    }
+    return move.win_prob_loss !== null && move.win_prob_loss !== undefined && move.win_prob_loss >= 0.08;
+  }
+
+  function isTargetUserMistake(move) {
+    if (!isMistakeMove(move)) return false;
+    const game = state.currentGame;
+    if (!game) return false;
+    const userLower = state.username.trim().toLowerCase();
+    const whiteLower = (game.white || "").trim().toLowerCase();
+    const blackLower = (game.black || "").trim().toLowerCase();
+    if (userLower && (userLower === whiteLower || userLower === blackLower)) {
+      const moverLower = isWhiteMover(move) ? whiteLower : blackLower;
+      return moverLower === userLower;
+    }
+    return true;
+  }
+
+  function jumpToNextMistake() {
+    const moves = state.currentGame?.moves || [];
+    if (moves.length === 0) return;
+    const mistakePlies = [];
+    moves.forEach((m, idx) => {
+      if (isTargetUserMistake(m)) {
+        mistakePlies.push(idx + 1);
+      }
+    });
+    if (mistakePlies.length === 0) return;
+    const next = mistakePlies.find((p) => p > state.plyIndex) ?? mistakePlies[0];
+    setPly(next);
+  }
+
+  function setMovesFilter(mode) {
+    state.movesFilter = mode === "mistakes" ? "mistakes" : "all";
+    $("btn-filter-all")?.classList.toggle("active", state.movesFilter === "all");
+    $("btn-filter-mistakes")?.classList.toggle("active", state.movesFilter === "mistakes");
+    renderMovesList();
+  }
+
   function renderMovesList() {
     const listEl = $("moves-list");
     const countEl = $("moves-count-label");
     const moves = state.currentGame?.moves || [];
-    countEl.textContent = `${moves.length} plies`;
 
     if (moves.length === 0) {
+      countEl.textContent = "0 plies";
       listEl.innerHTML = '<div class="empty-state">No analyzed moves stored for this game.</div>';
       return;
     }
 
+    const entries = moves
+      .map((m, idx) => ({ move: m, plyIdx: idx + 1 }))
+      .filter((entry) =>
+        state.movesFilter === "mistakes" ? isTargetUserMistake(entry.move) : true
+      );
+
+    countEl.textContent =
+      state.movesFilter === "mistakes"
+        ? `${entries.length} mistakes / ${moves.length} plies`
+        : `${moves.length} plies`;
+
+    if (entries.length === 0) {
+      listEl.innerHTML =
+        '<div class="empty-state">No mistakes found for this filter.</div>';
+      return;
+    }
+
     const frag = document.createDocumentFragment();
-    moves.forEach((m, idx) => {
-      const plyIdx = idx + 1;
+    entries.forEach(({ move: m, plyIdx }) => {
       const whiteMove = isWhiteMover(m);
       const moverName = whiteMove ? state.currentGame.white : state.currentGame.black;
       const role = resolvePlayerRole(moverName);
@@ -801,24 +917,42 @@
     const game = state.currentGame;
     const moves = game?.moves || [];
     const currentMove = state.plyIndex > 0 ? moves[state.plyIndex - 1] : null;
-    const fen = currentMove
+    const baseFen = currentMove
       ? currentMove.fen_after
       : moves.length > 0 && moves[0].fen_before
       ? moves[0].fen_before
       : START_FEN;
 
+    const preview = state.pvPreview;
+    const fen = preview ? preview.fen : baseFen;
+    const lastMoveUci = preview ? preview.uci : currentMove ? currentMove.uci : null;
+
+    const bannerEl = $("pv-preview-banner");
+    if (bannerEl) {
+      if (preview) {
+        $("pv-preview-label").textContent = preview.label;
+        bannerEl.classList.remove("hidden");
+      } else {
+        bannerEl.classList.add("hidden");
+      }
+    }
+
     renderBoard($("analyze-board"), fen, {
       flipped: state.analyzeFlipped,
-      lastMoveUci: currentMove ? currentMove.uci : null,
+      lastMoveUci,
     });
 
     const arrows = [];
-    if (state.showArrows && currentMove) {
-      if (currentMove.best_move_uci && currentMove.best_move_uci !== currentMove.uci) {
-        arrows.push({ uci: currentMove.uci, color: "#ffa459", opacity: 0.72 });
-        arrows.push({ uci: currentMove.best_move_uci, color: "#81b64c", opacity: 0.9 });
-      } else if (currentMove.uci) {
-        arrows.push({ uci: currentMove.uci, color: "#81b64c", opacity: 0.8 });
+    if (state.showArrows) {
+      if (preview && preview.uci) {
+        arrows.push({ uci: preview.uci, color: "#5c9ce6", opacity: 0.9 });
+      } else if (currentMove) {
+        if (currentMove.best_move_uci && currentMove.best_move_uci !== currentMove.uci) {
+          arrows.push({ uci: currentMove.uci, color: "#ffa459", opacity: 0.72 });
+          arrows.push({ uci: currentMove.best_move_uci, color: "#81b64c", opacity: 0.9 });
+        } else if (currentMove.uci) {
+          arrows.push({ uci: currentMove.uci, color: "#81b64c", opacity: 0.8 });
+        }
       }
     }
     renderArrows($("analyze-arrows"), arrows, state.analyzeFlipped);
@@ -842,6 +976,7 @@
 
   function setPly(idx) {
     const maxPly = state.currentGame?.moves?.length || 0;
+    state.pvPreview = null;
     state.plyIndex = Math.max(0, Math.min(maxPly, idx));
     updateAnalyzeView();
   }
@@ -892,6 +1027,7 @@
       const game = await apiJson(`/api/games/${encodeURIComponent(gameId)}`);
       state.currentGame = game;
       state.plyIndex = 0;
+      state.pvPreview = null;
 
       if (!state.manualFlip && state.username.trim()) {
         const userLower = state.username.trim().toLowerCase();
@@ -1037,9 +1173,117 @@
     el.textContent = message;
   }
 
+  function formatEvalSnapshot(snap) {
+    if (!snap) return "—";
+    if (snap.formatted) return snap.formatted;
+    if (snap.expectation !== null && snap.expectation !== undefined) {
+      return `${(Number(snap.expectation) * 100).toFixed(0)}% WDL`;
+    }
+    return "—";
+  }
+
+  function clearTrainPvPreview() {
+    if (!state.trainPvPreview) return;
+    state.trainPvPreview = null;
+    renderTrainView();
+  }
+
+  function renderTrainWhyBox(card) {
+    const box = $("train-why-box");
+    if (!box) return;
+    if (!card || (!state.trainSolved && !state.trainRevealed)) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+
+    const playedEval = formatEvalSnapshot(card.eval_after_played);
+    const bestEval = formatEvalSnapshot(card.eval_best);
+    const lossText =
+      card.win_prob_loss !== null && card.win_prob_loss !== undefined
+        ? `-${(Number(card.win_prob_loss) * 100).toFixed(1)}%`
+        : "—";
+
+    box.classList.remove("hidden");
+    box.innerHTML = `
+      <div class="why-title">Why this works</div>
+      <div class="why-swing-grid">
+        <div class="why-swing-item">
+          <span class="why-swing-label">Played (${escapeHtml(card.played_move)})</span>
+          <span class="why-swing-val bad">${escapeHtml(playedEval)}</span>
+        </div>
+        <div class="why-swing-item">
+          <span class="why-swing-label">Best (${escapeHtml(card.best_move)})</span>
+          <span class="why-swing-val good">${escapeHtml(bestEval)}</span>
+        </div>
+        <div class="why-swing-item">
+          <span class="why-swing-label">Eval Swing (ΔE)</span>
+          <span class="why-swing-val bad">${escapeHtml(lossText)}</span>
+        </div>
+      </div>
+    `;
+
+    const appendStepStrip = (labelText, steps, keyPrefix, bannerPrefix) => {
+      if (!steps || steps.length === 0) return;
+      const strip = document.createElement("div");
+      strip.className = "why-pv-strip";
+      const lbl = document.createElement("span");
+      lbl.className = "pv-label";
+      lbl.textContent = labelText;
+      strip.appendChild(lbl);
+
+      steps.slice(0, 8).forEach((step, idx) => {
+        const chipKey = `${keyPrefix}:${idx}`;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `pv-chip${state.trainPvPreview?.chipKey === chipKey ? " active" : ""}`;
+        btn.textContent = step.san;
+        btn.title = `Preview ${step.san} on the training board`;
+        btn.addEventListener("click", () => {
+          if (state.trainPvPreview?.chipKey === chipKey) {
+            clearTrainPvPreview();
+            return;
+          }
+          const linePreview = steps
+            .slice(0, idx + 1)
+            .map((s) => s.san)
+            .join(" ");
+          state.trainSelectedSquare = null;
+          state.trainPvPreview = {
+            fen: step.fen,
+            uci: step.uci,
+            label: `${bannerPrefix}: ${linePreview}`,
+            chipKey,
+          };
+          renderTrainView();
+        });
+        strip.appendChild(btn);
+      });
+      box.appendChild(strip);
+    };
+
+    const pvSteps = card.pv_steps || [];
+    if (pvSteps.length > 0 && card.pv_kind === "best") {
+      appendStepStrip("Best line:", pvSteps, "pv", "Best line");
+    } else if (pvSteps.length > 0) {
+      if (card.best_step) {
+        appendStepStrip("Best move:", [card.best_step], "best", "Best move");
+      }
+      appendStepStrip(`Refutation of ${card.played_move}:`, pvSteps, "pv", `After ${card.played_move}`);
+    } else if (card.best_step) {
+      appendStepStrip("Best move:", [card.best_step], "best", "Best move");
+    } else if (card.pv && card.pv.length > 0) {
+      const strip = document.createElement("div");
+      strip.className = "why-pv-strip muted small";
+      strip.textContent = `PV: ${card.pv.slice(0, 8).join(" ")}`;
+      box.appendChild(strip);
+    }
+  }
+
   function renderTrainView() {
     const card = currentTrainCard();
     const sm2Buttons = document.querySelectorAll("#sm2-buttons .sm2-btn");
+    const pvBanner = $("train-pv-banner");
 
     if (!card) {
       $("train-prompt-title").textContent = "All caught up!";
@@ -1047,12 +1291,14 @@
       $("train-card-id").textContent = "No due puzzles";
       $("train-class-pill").className = "class-pill hidden";
       $("train-context").innerHTML =
-        '<p class="muted">Run <code>uv run python -m chess_bot.cli train sync</code> to extract puzzles from analyzed blunders.</p>';
+        '<p class="muted">Run <code>uv run python -m chess_bot.cli train sync</code> or click <strong>Sync Games</strong> to extract puzzles from analyzed blunders.</p>';
       $("train-move-input").value = "";
       $("train-move-input").disabled = true;
       $("btn-train-check").disabled = true;
       $("btn-train-reveal").disabled = true;
       sm2Buttons.forEach((b) => (b.disabled = true));
+      if (pvBanner) pvBanner.classList.add("hidden");
+      renderTrainWhyBox(null);
       showTrainFeedback(null, "");
       renderBoard($("train-board"), START_FEN, { flipped: state.trainFlipped });
       renderArrows($("train-arrows"), [], state.trainFlipped);
@@ -1089,17 +1335,34 @@
     $("btn-train-reveal").disabled = false;
     sm2Buttons.forEach((b) => (b.disabled = false));
 
-    renderBoard($("train-board"), card.fen, {
-      flipped: state.trainFlipped,
-      selectedSquare: state.trainSelectedSquare,
-      onSquareClick: handleTrainSquareClick,
-    });
-    renderArrows($("train-arrows"), state.trainLastArrows, state.trainFlipped);
+    if (state.trainPvPreview) {
+      if (pvBanner) {
+        pvBanner.classList.remove("hidden");
+        $("train-pv-label").textContent = state.trainPvPreview.label;
+      }
+      renderBoard($("train-board"), state.trainPvPreview.fen, {
+        flipped: state.trainFlipped,
+      });
+      const previewArrows = state.trainPvPreview.uci
+        ? [{ uci: state.trainPvPreview.uci, color: "#5c9ce6", opacity: 0.92 }]
+        : [];
+      renderArrows($("train-arrows"), previewArrows, state.trainFlipped);
+    } else {
+      if (pvBanner) pvBanner.classList.add("hidden");
+      renderBoard($("train-board"), card.fen, {
+        flipped: state.trainFlipped,
+        selectedSquare: state.trainSelectedSquare,
+        onSquareClick: handleTrainSquareClick,
+      });
+      renderArrows($("train-arrows"), state.trainLastArrows, state.trainFlipped);
+    }
+
+    renderTrainWhyBox(card);
   }
 
   function handleTrainSquareClick(sq, piece) {
     const card = currentTrainCard();
-    if (!card) return;
+    if (!card || state.trainPvPreview) return;
     const { board, turn } = parseFen(card.fen);
     const pieceIsOwn =
       piece && ((turn === "w" && piece === piece.toUpperCase()) || (turn === "b" && piece === piece.toLowerCase()));
@@ -1149,6 +1412,8 @@
       });
 
       if (res.correct) {
+        state.trainSolved = true;
+        state.trainPvPreview = null;
         state.trainLastArrows = res.best_move_uci
           ? [{ uci: res.best_move_uci, color: "#81b64c", opacity: 0.92 }]
           : [];
@@ -1170,6 +1435,7 @@
     const card = currentTrainCard();
     if (!card) return;
     state.trainRevealed = true;
+    state.trainPvPreview = null;
     state.trainLastArrows = [];
     if (card.played_move_uci) {
       state.trainLastArrows.push({ uci: card.played_move_uci, color: "#ffa459", opacity: 0.65 });
@@ -1196,7 +1462,9 @@
         state.trainIndex = 0;
       }
       state.trainSelectedSquare = null;
+      state.trainSolved = false;
       state.trainRevealed = false;
+      state.trainPvPreview = null;
       state.trainLastArrows = [];
       $("train-move-input").value = "";
 
@@ -1220,7 +1488,9 @@
       state.trainStats = data.stats || null;
       state.trainIndex = 0;
       state.trainSelectedSquare = null;
+      state.trainSolved = false;
       state.trainRevealed = false;
+      state.trainPvPreview = null;
       state.trainLastArrows = [];
       updateTrainStatsUI(state.trainStats);
 
@@ -1301,17 +1571,18 @@
             .filter((p) => phases[p])
             .map((p) => {
               const est = phases[p];
-              const leftPct = Math.max(0, Math.min(100, est.ci_lower * 100));
-              const widthPct = Math.max(2, Math.min(100 - leftPct, (est.ci_upper - est.ci_lower) * 100));
-              const meanPct = Math.max(0, Math.min(100, est.posterior_mean * 100));
+              const clampedLow = Math.max(0, Math.min(100, est.ci_lower * 100));
+              const clampedHigh = Math.max(clampedLow, Math.min(100, est.ci_upper * 100));
+              const clampedMean = Math.max(0, Math.min(100, est.posterior_mean * 100));
+              const widthPct = Math.max(2, clampedHigh - clampedLow);
               return `
                 <div class="skill-bar-row">
                   <span>${escapeHtml(p[0].toUpperCase() + p.slice(1))}</span>
                   <div class="skill-track">
-                    <div class="skill-ci" style="left:${leftPct.toFixed(1)}%;width:${widthPct.toFixed(1)}%"></div>
-                    <div class="skill-mean-dot" style="left:${meanPct.toFixed(1)}%"></div>
+                    <div class="skill-ci" style="left:${clampedLow.toFixed(1)}%;width:${widthPct.toFixed(1)}%"></div>
+                    <div class="skill-mean-dot" style="left:${clampedMean.toFixed(1)}%"></div>
                   </div>
-                  <span class="muted small">${(est.posterior_mean * 100).toFixed(1)}% [${(est.ci_lower * 100).toFixed(0)}–${(est.ci_upper * 100).toFixed(0)}%] (n=${est.sample_size})</span>
+                  <span class="muted small">${clampedMean.toFixed(1)}% [${clampedLow.toFixed(0)}–${clampedHigh.toFixed(0)}%] (n=${est.sample_size})</span>
                 </div>
               `;
             })
@@ -1391,6 +1662,150 @@
     }
   }
 
+  /* ==================== SYNC GAMES MODAL ==================== */
+  function stopSyncPolling() {
+    if (state.syncPollTimer) {
+      window.clearTimeout(state.syncPollTimer);
+      state.syncPollTimer = null;
+    }
+  }
+
+  function showSyncError(message) {
+    const el = $("sync-error-banner");
+    if (!el) return;
+    if (!message) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    el.classList.remove("hidden");
+    el.textContent = message;
+  }
+
+  function renderSyncStatus(status) {
+    const wrap = $("sync-progress-wrap");
+    const fill = $("sync-progress-fill");
+    const text = $("sync-status-text");
+    const startBtn = $("btn-start-sync");
+    if (!wrap || !fill || !text || !startBtn) return;
+
+    const total = Number(status.total || 0);
+    const completed = Number(status.completed || 0);
+    const analyzed = Number(status.analyzed || 0);
+    const skipped = Number(status.skipped || 0);
+    const syncedCards = Number(status.synced_cards || 0);
+    const prunedCards = Number(status.pruned_cards || 0);
+
+    wrap.classList.remove("hidden");
+    if (status.running) {
+      const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 12;
+      fill.style.width = `${pct}%`;
+      text.textContent =
+        total > 0
+          ? `Syncing ${completed}/${total} games (analyzed ${analyzed}, cached ${skipped})...`
+          : `Fetching recent games for ${status.username || "player"}...`;
+      startBtn.disabled = true;
+      showSyncError("");
+      return;
+    }
+
+    startBtn.disabled = false;
+    if (status.last_error) {
+      fill.style.width = "100%";
+      text.textContent = "Sync failed.";
+      showSyncError(status.last_error);
+      return;
+    }
+
+    fill.style.width = "100%";
+    const prunedSuffix = prunedCards > 0 ? `, pruned ${prunedCards} stale` : "";
+    text.textContent = `Done: ${completed}/${total} games (${analyzed} analyzed, ${skipped} cached) · +${syncedCards} SM-2 cards${prunedSuffix}.`;
+    showSyncError("");
+  }
+
+  async function pollSyncStatus() {
+    try {
+      const status = await apiJson("/api/sync/status");
+      renderSyncStatus(status);
+      if (status.running) {
+        state.syncPollTimer = window.setTimeout(pollSyncStatus, 750);
+        return;
+      }
+
+      stopSyncPolling();
+      if (!status.last_error) {
+        if (!state.username.trim() && status.username) {
+          state.username = status.username;
+          $("global-username").value = status.username;
+        }
+        await loadGamesList();
+        await loadTrainDue();
+        if (state.activeTab === "profile") {
+          await loadProfile();
+        }
+      }
+    } catch (err) {
+      stopSyncPolling();
+      $("btn-start-sync").disabled = false;
+      showSyncError(err.message);
+    }
+  }
+
+  async function openSyncModal() {
+    const modal = $("sync-modal");
+    if (!modal) return;
+    if (!$("sync-username").value.trim() && state.username.trim()) {
+      $("sync-username").value = state.username.trim();
+    }
+    showSyncError("");
+    modal.classList.remove("hidden");
+    try {
+      const status = await apiJson("/api/sync/status");
+      if (status.running) {
+        renderSyncStatus(status);
+        stopSyncPolling();
+        state.syncPollTimer = window.setTimeout(pollSyncStatus, 750);
+      }
+    } catch {
+      // Ignore transient status fetch failure when opening modal
+    }
+  }
+
+  function closeSyncModal() {
+    const modal = $("sync-modal");
+    if (!modal) return;
+    modal.classList.add("hidden");
+    stopSyncPolling();
+  }
+
+  async function startSyncGames() {
+    const username = $("sync-username").value.trim();
+    const limit = Math.max(1, Math.min(50, Number($("sync-limit").value) || 5));
+    const depth = Math.max(1, Math.min(30, Number($("sync-depth").value) || 12));
+    const multipv = Math.max(1, Math.min(10, Number($("sync-multipv").value) || 5));
+
+    if (!username) {
+      showSyncError("Please enter a Chess.com username.");
+      return;
+    }
+
+    stopSyncPolling();
+    showSyncError("");
+    $("btn-start-sync").disabled = true;
+
+    try {
+      const status = await apiJson("/api/sync", {
+        method: "POST",
+        body: JSON.stringify({ username, limit, depth, multipv }),
+      });
+      renderSyncStatus(status);
+      state.syncPollTimer = window.setTimeout(pollSyncStatus, 500);
+    } catch (err) {
+      $("btn-start-sync").disabled = false;
+      showSyncError(err.message);
+    }
+  }
+
   /* ==================== EVENT BINDINGS ==================== */
   function bindEvents() {
     document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -1406,6 +1821,17 @@
     $("global-username").addEventListener("change", () => {
       if (state.activeTab === "profile") {
         loadProfile();
+      }
+    });
+
+    // Sync modal controls
+    $("btn-open-sync").addEventListener("click", openSyncModal);
+    $("btn-close-sync").addEventListener("click", closeSyncModal);
+    $("btn-cancel-sync").addEventListener("click", closeSyncModal);
+    $("btn-start-sync").addEventListener("click", startSyncGames);
+    $("sync-modal").addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        closeSyncModal();
       }
     });
 
@@ -1429,12 +1855,19 @@
       state.showArrows = e.target.checked;
       updateAnalyzeView();
     });
+    $("btn-return-game").addEventListener("click", clearPvPreview);
+
+    $("btn-filter-all").addEventListener("click", () => setMovesFilter("all"));
+    $("btn-filter-mistakes").addEventListener("click", () => setMovesFilter("mistakes"));
+    $("btn-next-mistake").addEventListener("click", jumpToNextMistake);
 
     $("eval-entropy-chart").addEventListener("click", (e) => {
       const moves = state.currentGame?.moves || [];
       if (moves.length === 0) return;
       const rect = e.currentTarget.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      if (!rect.width) return;
+      const svgX = ((e.clientX - rect.left) / rect.width) * 420;
+      const ratio = Math.max(0, Math.min(1, (svgX - 8) / (420 - 16)));
       setPly(Math.round(ratio * moves.length));
     });
 
@@ -1446,6 +1879,7 @@
       state.trainFlipped = !state.trainFlipped;
       renderTrainView();
     });
+    $("btn-train-return-puzzle").addEventListener("click", clearTrainPvPreview);
     $("btn-train-check").addEventListener("click", () => submitTrainCheck());
     $("train-move-input").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -1461,8 +1895,27 @@
     // Profile controls
     $("btn-refresh-profile").addEventListener("click", loadProfile);
 
-    // Keyboard navigation for Analyze tab
+    // Keyboard navigation
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        const modal = $("sync-modal");
+        if (modal && !modal.classList.contains("hidden")) {
+          e.preventDefault();
+          closeSyncModal();
+          return;
+        }
+        if (state.activeTab === "analyze" && state.pvPreview) {
+          e.preventDefault();
+          clearPvPreview();
+          return;
+        }
+        if (state.activeTab === "train" && state.trainPvPreview) {
+          e.preventDefault();
+          clearTrainPvPreview();
+          return;
+        }
+      }
+
       if (state.activeTab !== "analyze") return;
       const tag = (e.target && e.target.tagName) || "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;

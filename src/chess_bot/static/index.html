@@ -4,6 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>chess-bot · Local Coach</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2381b64c'/%3E%3Cpath d='M19 52 L45 52 L45 46 C45 38 47 29 43 20 C41 15 36.5 11.5 30.5 10 L28.5 6 L24.5 10.5 C19 14 16 20 15.5 25.5 C15.2 28 17.2 30 19.6 29.4 L24.5 27.2 C26.2 26.4 27.8 27 28.5 28.5 C25 32 21.2 37.5 19 46 Z' fill='%23ffffff' stroke='%231b2611' stroke-width='2.6' stroke-linejoin='round'/%3E%3Ccircle cx='24.5' cy='18.5' r='2.1' fill='%231b2611'/%3E%3Cpath d='M20 46.5 H44' stroke='%23d9e7ca' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E"
+  />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -22,14 +27,19 @@
       <button class="tab-btn" role="tab" aria-selected="false" data-tab="profile">Profile</button>
     </nav>
 
-    <div class="user-filter">
-      <label for="global-username" class="sr-only">Target username</label>
-      <input
-        id="global-username"
-        type="text"
-        placeholder="Your username (for [YOU])"
-        autocomplete="off"
-      />
+    <div class="topbar-actions">
+      <div class="user-filter">
+        <label for="global-username" class="sr-only">Target username</label>
+        <input
+          id="global-username"
+          type="text"
+          placeholder="Your username (for [YOU])"
+          autocomplete="off"
+        />
+      </div>
+      <button class="btn-primary btn-sm" id="btn-open-sync" title="Fetch &amp; analyze recent Chess.com games">
+        ↻ Sync Games
+      </button>
     </div>
   </header>
 
@@ -54,6 +64,7 @@
                     <div class="player-name-row">
                       <span class="player-name" id="top-player-name">Black</span>
                       <span class="role-badge hidden" id="top-player-role"></span>
+                      <span class="accuracy-pill hidden" id="top-player-accuracy" title="Game accuracy from mean WDL loss"></span>
                     </div>
                     <div class="captured-row" id="top-captured"></div>
                   </div>
@@ -73,6 +84,7 @@
                     <div class="player-name-row">
                       <span class="player-name" id="bottom-player-name">White</span>
                       <span class="role-badge hidden" id="bottom-player-role"></span>
+                      <span class="accuracy-pill hidden" id="bottom-player-accuracy" title="Game accuracy from mean WDL loss"></span>
                     </div>
                     <div class="captured-row" id="bottom-captured"></div>
                   </div>
@@ -80,6 +92,11 @@
                 <div class="clock-box active-clock" id="bottom-clock">--:--</div>
               </div>
             </div>
+          </div>
+
+          <div class="pv-preview-banner hidden" id="pv-preview-banner">
+            <span id="pv-preview-label">Previewing engine line</span>
+            <button class="btn-secondary btn-sm" id="btn-return-game">↩ Return to Game</button>
           </div>
 
           <div class="board-controls">
@@ -135,7 +152,7 @@
               </span>
             </div>
             <div class="chart-wrap">
-              <svg id="eval-entropy-chart" viewBox="0 0 420 118" preserveAspectRatio="none"></svg>
+              <svg id="eval-entropy-chart" viewBox="0 0 420 118" preserveAspectRatio="none" title="Click anywhere to jump to that ply"></svg>
             </div>
           </div>
 
@@ -143,6 +160,15 @@
             <div class="card-header">
               <span class="card-title">Moves</span>
               <span class="muted small" id="moves-count-label">0 plies</span>
+            </div>
+            <div class="moves-toolbar">
+              <div class="segmented-toggle" role="group" aria-label="Filter moves">
+                <button class="seg-btn active" id="btn-filter-all" data-filter="all">All</button>
+                <button class="seg-btn" id="btn-filter-mistakes" data-filter="mistakes">My Mistakes</button>
+              </div>
+              <button class="btn-secondary btn-sm" id="btn-next-mistake" title="Jump to next mistake or blunder">
+                Next Mistake →
+              </button>
             </div>
             <div class="moves-list" id="moves-list">
               <div class="empty-state">No moves loaded.</div>
@@ -188,6 +214,11 @@
               <div class="chessboard" id="train-board" aria-label="SM-2 training chessboard"></div>
               <svg class="board-arrows" id="train-arrows" viewBox="0 0 800 800" aria-hidden="true"></svg>
             </div>
+
+            <div class="pv-preview-banner hidden" id="train-pv-banner">
+              <span id="train-pv-label">Previewing engine continuation</span>
+              <button class="btn-secondary btn-sm" id="btn-train-return-puzzle">↩ Return to Puzzle</button>
+            </div>
           </div>
         </div>
 
@@ -222,6 +253,8 @@
             </div>
 
             <div id="train-feedback" class="feedback-banner hidden"></div>
+
+            <div id="train-why-box" class="why-box hidden"></div>
 
             <div class="sm2-rating-box">
               <div class="small muted">Rate recall quality (SM-2):</div>
@@ -283,6 +316,48 @@
     </section>
   </main>
 
+  <!-- ================= SYNC GAMES MODAL ================= -->
+  <div id="sync-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sync-modal-title">
+    <div class="modal-dialog card">
+      <div class="card-header">
+        <span class="card-title" id="sync-modal-title">Sync &amp; Analyze Chess.com Games</span>
+        <button class="btn-ghost" id="btn-close-sync" aria-label="Close">✕</button>
+      </div>
+      <div class="sync-form">
+        <label class="form-field">
+          <span>Chess.com Username</span>
+          <input id="sync-username" type="text" placeholder="e.g. A_french_man" autocomplete="off" />
+        </label>
+        <div class="sync-grid-3">
+          <label class="form-field">
+            <span>Games Limit</span>
+            <input id="sync-limit" type="number" min="1" max="50" value="5" />
+          </label>
+          <label class="form-field">
+            <span>Depth</span>
+            <input id="sync-depth" type="number" min="1" max="30" value="12" />
+          </label>
+          <label class="form-field">
+            <span>MultiPV</span>
+            <input id="sync-multipv" type="number" min="1" max="10" value="5" />
+          </label>
+        </div>
+        <div id="sync-progress-wrap" class="sync-progress-wrap hidden">
+          <div class="sync-progress-track">
+            <div id="sync-progress-fill" class="sync-progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="sync-status-text" class="small muted">Idle</div>
+        </div>
+        <div id="sync-error-banner" class="feedback-banner err hidden"></div>
+        <div class="modal-actions">
+          <button class="btn-secondary" id="btn-cancel-sync">Close</button>
+          <button class="btn-primary" id="btn-start-sync">Start Sync</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
 </body>
 </html>
+
