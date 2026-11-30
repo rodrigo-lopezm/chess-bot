@@ -174,10 +174,14 @@ def test_static_root_and_assets(seeded_db: Path) -> None:
     css = client.get("/static/styles.css")
     assert css.status_code == 200
     assert "--sq-dark" in css.text
+    assert ".cls-book" in css.text
 
     js = client.get("/static/app.js")
     assert js.status_code == 200
     assert "START_FEN" in js.text
+    assert "isKnightJump" in js.text
+    assert "BOOK_ICON_SVG" in js.text
+    assert "cls-book" in js.text
 
 
 def test_list_games_and_get_game_detail(seeded_db: Path) -> None:
@@ -203,7 +207,10 @@ def test_list_games_and_get_game_detail(seeded_db: Path) -> None:
     detail = detail_resp.json()
     assert detail["id"] == URL_GAME_ID
     assert detail["total_plies"] == 4
+    assert detail["out_of_book_ply"] == 4
+    assert detail["last_book_ply"] == 3
     assert len(detail["moves"]) == 4
+    assert [m["classification"] for m in detail["moves"][:3]] == ["Book", "Book", "Book"]
 
     blunder = detail["moves"][3]
     expected_keys = {
@@ -443,3 +450,92 @@ def test_train_due_check_and_review_workflow(seeded_db: Path) -> None:
     # Missing card review returns 404
     missing_review = client.post("/api/train/missing-card/review", json={"quality": 4})
     assert missing_review.status_code == 404
+
+
+def test_game_detail_book_edge_cases(tmp_path: Path) -> None:
+    """Verify all-in-book games and severe in-book blunder overrides in GET /api/games/{id}."""
+    db_path = tmp_path / "book_edge.db"
+
+    def _build_moves(
+        uci_specs: list[tuple[str, MoveClassification, float]],
+    ) -> list[EvaluatedMove]:
+        board = chess.Board()
+        result: list[EvaluatedMove] = []
+        for idx, (uci, cls, exp) in enumerate(uci_specs, start=1):
+            fen_before = board.fen()
+            mv = chess.Move.from_uci(uci)
+            san = board.san(mv)
+            board.push(mv)
+            result.append(
+                EvaluatedMove(
+                    ply=idx,
+                    move_uci=uci,
+                    move_san=san,
+                    fen_before=fen_before,
+                    fen_after=board.fen(),
+                    score_cp=20,
+                    eval_expectation=exp,
+                    best_move_uci=uci,
+                    best_move_san=san,
+                    pv=[san],
+                    classification=cls,
+                )
+            )
+        return result
+
+    all_in_book = AnalyzedGame(
+        game_id="all_book_game",
+        white="Alice",
+        black="Bob",
+        date="2026-03-12",
+        result="*",
+        eco="C44",
+        opening_name="King's Knight Opening",
+        analyzed=True,
+        moves=_build_moves([
+            ("e2e4", MoveClassification.BEST, 0.52),
+            ("e7e5", MoveClassification.GOOD, 0.48),
+            ("g1f3", MoveClassification.EXCELLENT, 0.53),
+            ("b8c6", MoveClassification.BEST, 0.47),
+        ]),
+    )
+
+    in_book_severe_blunder = AnalyzedGame(
+        game_id="in_book_blunder_game",
+        white="Alice",
+        black="Bob",
+        date="2026-03-13",
+        result="*",
+        eco="C20",
+        opening_name="King's Pawn Game: Open",
+        analyzed=True,
+        moves=_build_moves([
+            ("e2e4", MoveClassification.BEST, 0.55),
+            ("e7e5", MoveClassification.BLUNDER, 0.20),  # (1 - 0.55) - 0.20 = 0.25 >= 0.20
+        ]),
+    )
+
+    with Database(str(db_path)) as db:
+        db.save_game(all_in_book)
+        db.save_game(in_book_severe_blunder)
+
+    client = TestClient(create_app(db_path))
+
+    resp_book = client.get("/api/games/all_book_game")
+    assert resp_book.status_code == 200
+    data_book = resp_book.json()
+    assert data_book["out_of_book_ply"] is None
+    assert data_book["last_book_ply"] == 4
+    assert [m["classification"] for m in data_book["moves"]] == [
+        "Book",
+        "Book",
+        "Book",
+        "Book",
+    ]
+
+    resp_blunder = client.get("/api/games/in_book_blunder_game")
+    assert resp_blunder.status_code == 200
+    data_blunder = resp_blunder.json()
+    assert data_blunder["out_of_book_ply"] is None
+    assert [m["classification"] for m in data_blunder["moves"]] == ["Book", "Blunder"]
+

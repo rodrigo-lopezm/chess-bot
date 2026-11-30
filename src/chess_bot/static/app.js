@@ -237,9 +237,17 @@
     return isWhiteMover(move) ? `${moveNum}. ${move.san}` : `${moveNum}... ${move.san}`;
   }
 
+  const BOOK_ICON_SVG = `
+    <svg class="class-pill-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M2 3.5C4.2 3.5 6.4 4.1 8 5.2C9.6 4.1 11.8 3.5 14 3.5V12.5C11.8 12.5 9.6 13.1 8 14C6.4 13.1 4.2 12.5 2 12.5V3.5Z"/>
+      <path d="M8 5.2V14"/>
+    </svg>
+  `.trim();
+
   function classificationClass(cls) {
     if (!cls) return "";
     const key = cls.toLowerCase();
+    if (key.includes("book")) return "cls-book";
     if (key.includes("great")) return "cls-great";
     if (key.includes("best")) return "cls-best";
     if (key.includes("excellent")) return "cls-excellent";
@@ -252,6 +260,7 @@
 
   function classificationColor(cls) {
     const map = {
+      "cls-book": "#b58863",
       "cls-best": "#81b64c",
       "cls-great": "#5c8bb0",
       "cls-excellent": "#96bc4b",
@@ -274,15 +283,40 @@
     return { x: col * 100 + 50, y: row * 100 + 50 };
   }
 
+  function isKnightJump(dx, dy) {
+    const absDx = Math.abs(dx);
+    const absDy = Math.abs(dy);
+    return (absDx === 100 && absDy === 200) || (absDx === 200 && absDy === 100);
+  }
+
+  function buildArrowHeadPolygon(tip, dir, headLength, headHalfWidth, color) {
+    const baseX = tip.x - dir.x * headLength;
+    const baseY = tip.y - dir.y * headLength;
+    const perpX = -dir.y;
+    const perpY = dir.x;
+    const p1x = baseX + perpX * headHalfWidth;
+    const p1y = baseY + perpY * headHalfWidth;
+    const p2x = baseX - perpX * headHalfWidth;
+    const p2y = baseY - perpY * headHalfWidth;
+    return {
+      base: { x: baseX, y: baseY },
+      svg: `<polygon points="${tip.x.toFixed(1)},${tip.y.toFixed(1)} ${p1x.toFixed(1)},${p1y.toFixed(1)} ${p2x.toFixed(1)},${p2y.toFixed(1)}" fill="${color}" />`,
+    };
+  }
+
   function renderArrows(svgEl, arrows, flipped) {
     if (!svgEl) return;
     if (!arrows || arrows.length === 0) {
       svgEl.innerHTML = "";
       return;
     }
-    const defs = [];
-    const lines = [];
-    arrows.forEach((arrow, idx) => {
+
+    const shaftWidth = 20;
+    const headLength = 34;
+    const headHalfWidth = 24;
+    const groups = [];
+
+    arrows.forEach((arrow) => {
       if (!arrow.uci || arrow.uci.length < 4) return;
       const from = squareToCenter(arrow.uci.slice(0, 2), flipped);
       const to = squareToCenter(arrow.uci.slice(2, 4), flipped);
@@ -293,28 +327,57 @@
       const len = Math.hypot(dx, dy);
       if (len < 1) return;
 
-      // Shorten tip slightly so arrowhead lands neatly inside target square
-      const shorten = 22;
-      const endX = to.x - (dx / len) * shorten;
-      const endY = to.y - (dy / len) * shorten;
-      const startX = from.x + (dx / len) * 10;
-      const startY = from.y + (dy / len) * 10;
-
-      const markerId = `${svgEl.id}-head-${idx}`;
       const color = arrow.color || "#81b64c";
-      const opacity = arrow.opacity ?? 0.85;
-      defs.push(`
-        <marker id="${markerId}" markerWidth="4.2" markerHeight="4.2" refX="2.1" refY="2.1" orient="auto">
-          <polygon points="0 0, 4.2 2.1, 0 4.2" fill="${color}" />
-        </marker>
-      `);
-      lines.push(`
-        <line x1="${startX}" y1="${startY}" x2="${endX}" y2="${endY}"
-              stroke="${color}" stroke-width="15" stroke-linecap="round"
-              stroke-opacity="${opacity}" marker-end="url(#${markerId})" />
-      `);
+      const opacity = arrow.opacity ?? 0.82;
+
+      if (isKnightJump(dx, dy)) {
+        // Move 2 squares along the long axis first, then bend 90° and enter target square
+        const verticalFirst = Math.abs(dy) > Math.abs(dx);
+        const dir1 = verticalFirst
+          ? { x: 0, y: Math.sign(dy) }
+          : { x: Math.sign(dx), y: 0 };
+        const dir2 = verticalFirst
+          ? { x: Math.sign(dx), y: 0 }
+          : { x: 0, y: Math.sign(dy) };
+        const corner = verticalFirst
+          ? { x: from.x, y: to.y }
+          : { x: to.x, y: from.y };
+
+        const startOffset = 28;
+        const startX = from.x + dir1.x * startOffset;
+        const startY = from.y + dir1.y * startOffset;
+        const head = buildArrowHeadPolygon(to, dir2, headLength, headHalfWidth, color);
+        const shaftEndX = head.base.x + dir2.x * 1;
+        const shaftEndY = head.base.y + dir2.y * 1;
+
+        groups.push(`
+          <g opacity="${opacity}">
+            <path d="M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${corner.x.toFixed(1)} ${corner.y.toFixed(1)} L ${shaftEndX.toFixed(1)} ${shaftEndY.toFixed(1)}"
+                  fill="none" stroke="${color}" stroke-width="${shaftWidth}"
+                  stroke-linejoin="miter" stroke-linecap="butt" />
+            ${head.svg}
+          </g>
+        `);
+      } else {
+        const dir = { x: dx / len, y: dy / len };
+        const startOffset = Math.min(28, len * 0.25);
+        const startX = from.x + dir.x * startOffset;
+        const startY = from.y + dir.y * startOffset;
+        const head = buildArrowHeadPolygon(to, dir, headLength, headHalfWidth, color);
+        const shaftEndX = head.base.x + dir.x * 1;
+        const shaftEndY = head.base.y + dir.y * 1;
+
+        groups.push(`
+          <g opacity="${opacity}">
+            <line x1="${startX.toFixed(1)}" y1="${startY.toFixed(1)}" x2="${shaftEndX.toFixed(1)}" y2="${shaftEndY.toFixed(1)}"
+                  stroke="${color}" stroke-width="${shaftWidth}" stroke-linecap="butt" />
+            ${head.svg}
+          </g>
+        `);
+      }
     });
-    svgEl.innerHTML = `<defs>${defs.join("")}</defs>${lines.join("")}`;
+
+    svgEl.innerHTML = groups.join("");
   }
 
   function renderBoard(boardEl, fen, options = {}) {
@@ -543,9 +606,14 @@
     titleEl.textContent = `${prefix} ${formatMoveNotation(move)}`;
 
     if (move.classification) {
-      pillEl.textContent = move.classification;
+      if (move.classification === "Book") {
+        pillEl.innerHTML = `${BOOK_ICON_SVG}<span>Book</span>`;
+      } else {
+        pillEl.textContent = move.classification;
+      }
       pillEl.className = `class-pill ${classificationClass(move.classification)}`;
     } else {
+      pillEl.textContent = "";
       pillEl.className = "class-pill hidden";
     }
 
@@ -647,10 +715,25 @@
             .join(" ")}" />`
         : "";
 
+    let theoryMarker = "";
+    const outOfBookPly = state.currentGame?.out_of_book_ply;
+    if (typeof outOfBookPly === "number" && outOfBookPly > 1 && outOfBookPly <= moves.length) {
+      const theoryX = xForPly(outOfBookPly - 0.5);
+      const labelAnchor = theoryX > W - 44 ? "end" : "start";
+      const labelX = labelAnchor === "end" ? theoryX - 3 : theoryX + 3;
+      theoryMarker = `
+        <line x1="${theoryX.toFixed(1)}" y1="4" x2="${theoryX.toFixed(1)}" y2="${H - 4}"
+              stroke="#c89b6e" stroke-dasharray="2.5 2.5" stroke-width="1.2" stroke-opacity="0.75" />
+        <text x="${labelX.toFixed(1)}" y="11" text-anchor="${labelAnchor}" fill="#c89b6e"
+              font-size="8.5" font-weight="700" opacity="0.9">Book</text>
+      `;
+    }
+
     const cursorX = xForPly(state.plyIndex);
     svg.innerHTML = `
       <line x1="${padX}" y1="${midY}" x2="${W - padX}" y2="${midY}" stroke="#44413c" stroke-dasharray="3 3" stroke-width="1" />
       <path d="${areaPath}" fill="rgba(235, 233, 229, 0.14)" />
+      ${theoryMarker}
       <polyline fill="none" stroke="#e8e6e3" stroke-width="1.8" points="${evalLine}" />
       ${entropyPolyline}
       ${markers.join("")}
@@ -695,12 +778,16 @@
         m.win_prob_loss !== null && m.win_prob_loss !== undefined && m.win_prob_loss >= 0.03
           ? `-${(m.win_prob_loss * 100).toFixed(0)}%`
           : "";
+      const indicatorHtml =
+        m.classification === "Book"
+          ? `<span class="move-book-badge" title="Book (Opening Theory)">${BOOK_ICON_SVG}<span>Book</span></span>`
+          : `<span class="move-dot" style="background:${dotColor}" title="${escapeHtml(m.classification || "")}"></span>`;
 
       row.innerHTML = `
         <span class="move-badge ${badgeCls}">${badgeText}</span>
         <span class="move-san-text">${escapeHtml(formatMoveNotation(m))}</span>
         <span class="move-loss">${escapeHtml(lossText)}</span>
-        <span class="move-dot" style="background:${dotColor}" title="${escapeHtml(m.classification || "")}"></span>
+        ${indicatorHtml}
       `;
       row.addEventListener("click", () => setPly(plyIdx));
       frag.appendChild(row);
@@ -820,6 +907,9 @@
         metaChips.push(
           `<span class="meta-chip">${escapeHtml([game.eco, game.opening_name].filter(Boolean).join(" · "))}</span>`
         );
+      }
+      if (game.out_of_book_ply) {
+        metaChips.push(`<span class="meta-chip">Out of book: ply ${game.out_of_book_ply}</span>`);
       }
       if (game.time_control) {
         metaChips.push(`<span class="meta-chip">TC ${escapeHtml(game.time_control)}</span>`);

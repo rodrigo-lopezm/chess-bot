@@ -25,11 +25,13 @@ from chess_bot.explorer import (
     LichessExplorerClient,
     find_opening_deviation,
 )
-from chess_bot.models import AnalyzedGame, EvaluatedMove
+from chess_bot.models import AnalyzedGame, EvaluatedMove, MoveClassification
+from chess_bot.openings import OpeningMatch, detect_opening, is_ply_in_book
 from chess_bot.profile import build_user_profile, compute_move_eval_loss
 from chess_bot.trainer import ReviewCard, SpacedRepetitionTrainer, check_solution
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+BOOK_BLUNDER_LOSS_THRESHOLD: float = 0.20
 
 
 class CheckMoveRequest(BaseModel):
@@ -60,8 +62,32 @@ def _extract_moves_san(game: AnalyzedGame) -> list[str]:
     return []
 
 
-def _serialize_game_moves(moves: list[EvaluatedMove]) -> list[dict[str, Any]]:
-    """Serialize EvaluatedMove objects with computed win_prob_loss for the Web API."""
+def _detect_game_opening(game: AnalyzedGame) -> Optional[OpeningMatch]:
+    """Detect ECO opening and out_of_book_ply from stored moves or PGN without mutating game."""
+    if game.moves:
+        ordered = sorted(game.moves, key=lambda m: m.ply)
+        first_fen = ordered[0].fen_before
+        if first_fen:
+            try:
+                if chess.Board(first_fen).board_fen() != chess.STARTING_BOARD_FEN:
+                    return None
+            except ValueError:
+                return None
+        return detect_opening(ordered)
+    if game.pgn:
+        parsed = chess.pgn.read_game(io.StringIO(game.pgn))
+        if parsed is not None:
+            if parsed.board().board_fen() != chess.STARTING_BOARD_FEN:
+                return None
+            return detect_opening(parsed)
+    return None
+
+
+def _serialize_game_moves(
+    moves: list[EvaluatedMove],
+    opening_match: Optional[OpeningMatch] = None,
+) -> list[dict[str, Any]]:
+    """Serialize EvaluatedMove objects with computed win_prob_loss and Book classification."""
     ordered = sorted(moves, key=lambda m: m.ply)
     serialized: list[dict[str, Any]] = []
     prev_move: Optional[EvaluatedMove] = None
@@ -69,6 +95,14 @@ def _serialize_game_moves(moves: list[EvaluatedMove]) -> list[dict[str, Any]]:
     for move in ordered:
         win_prob_loss = compute_move_eval_loss(move, prev_move)
         prev_move = move
+        classification = move.classification.value if move.classification else None
+        is_severe_blunder = (
+            win_prob_loss is not None
+            and win_prob_loss >= BOOK_BLUNDER_LOSS_THRESHOLD - 1e-9
+        )
+        if is_ply_in_book(move.ply, opening_match) and not is_severe_blunder:
+            classification = MoveClassification.BOOK.value
+
         serialized.append(
             {
                 "ply": move.ply,
@@ -76,7 +110,7 @@ def _serialize_game_moves(moves: list[EvaluatedMove]) -> list[dict[str, Any]]:
                 "uci": move.move_uci,
                 "fen_before": move.fen_before,
                 "fen_after": move.fen_after,
-                "classification": move.classification.value if move.classification else None,
+                "classification": classification,
                 "score_cp_after": move.score_cp,
                 "score_mate_after": move.score_mate,
                 "eval_expectation": move.eval_expectation,
@@ -268,7 +302,8 @@ def create_app(
         if game is None:
             raise HTTPException(status_code=404, detail=f"Game '{game_id}' not found")
 
-        serialized_moves = _serialize_game_moves(game.moves)
+        opening_match = _detect_game_opening(game)
+        serialized_moves = _serialize_game_moves(game.moves, opening_match=opening_match)
         return {
             "id": game.game_id,
             "game_id": game.game_id,
@@ -276,10 +311,12 @@ def create_app(
             "black": game.black,
             "date": game.date,
             "result": game.result,
-            "eco": game.eco,
-            "opening_name": game.opening_name,
+            "eco": game.eco or (opening_match.eco if opening_match else None),
+            "opening_name": game.opening_name or (opening_match.name if opening_match else None),
             "time_control": game.time_control,
             "analyzed": game.analyzed,
+            "out_of_book_ply": opening_match.out_of_book_ply if opening_match else None,
+            "last_book_ply": opening_match.last_book_ply if opening_match else 0,
             "total_plies": len(serialized_moves),
             "moves": serialized_moves,
         }

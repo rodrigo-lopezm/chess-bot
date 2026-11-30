@@ -25,6 +25,7 @@
   --eval-black: #403d39;
   --eval-white: #ffffff;
 
+  --cls-book: #b58863;
   --cls-best: #81b64c;
   --cls-great: #5c8bb0;
   --cls-excellent: #96bc4b;
@@ -677,6 +678,9 @@ body {
 
 /* Classification pills */
 .class-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11px;
   font-weight: 700;
   padding: 2px 8px;
@@ -685,6 +689,13 @@ body {
   white-space: nowrap;
 }
 
+.class-pill-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.cls-book { background: linear-gradient(135deg, #c89b6e, #b58863); color: #1b140d; }
 .cls-best { background: var(--cls-best); color: #fff; }
 .cls-great { background: var(--cls-great); color: #fff; }
 .cls-excellent { background: var(--cls-excellent); color: #161512; }
@@ -843,6 +854,26 @@ body {
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  justify-self: end;
+}
+
+.move-book-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(181, 136, 99, 0.24);
+  color: #deb487;
+  border: 1px solid rgba(200, 155, 110, 0.45);
+  justify-self: end;
+}
+
+.move-book-badge svg {
+  width: 10px;
+  height: 10px;
 }
 
 .move-loss {
