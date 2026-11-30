@@ -894,28 +894,32 @@ def test_analyze_reference_pgn_default_filtering_vs_verbose(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Default analyze filters highlights to user_color + meaningful impact + post-book; --verbose shows all."""
+    """Default analyze filters highlights to user_color + meaningful moments; --verbose/--all-plies shows all."""
+    import chess
+
     # Per-ply synthetic engine data matching key turning points of A_french_man vs Itz_Dko
     # (Petrov's Defense: out_of_book_ply = 5, i.e. 3. d4).
     ply_evals: dict[int, tuple[MoveClassification, float, str | None, int | None, list[str]]] = {
         1: (MoveClassification.BEST, 0.54, "e4", None, []),
         2: (MoveClassification.GREAT, 0.44, "e5", None, []),
-        3: (MoveClassification.GREAT, 0.55, "Nf3", None, []),          # White in-book, loss=0.01 < 0.04
-        4: (MoveClassification.GREAT, 0.44, "Nf6", None, []),          # Black in-book, has tactical fact
+        3: (MoveClassification.GREAT, 0.55, "Nf3", None, []),          # White in-book, suppressed
+        4: (MoveClassification.GREAT, 0.44, "Nc6", None, []),          # Black in-book, has tactical fact
         5: (MoveClassification.GREAT, 0.55, "Nxe5", None, []),         # White at out_of_book_ply=5
-        6: (MoveClassification.GREAT, 0.44, "exd4", None, []),
-        7: (MoveClassification.GOOD, 0.47, "e5", None, []),            # White Good with loss=0.09 >= 0.04
+        6: (MoveClassification.GREAT, 0.44, "Nxe4", None, []),
+        7: (MoveClassification.GOOD, 0.47, "e5", None, []),            # White Good (excluded in default)
         9: (MoveClassification.MISTAKE, 0.22, "Qe2", None, []),        # White Mistake
         11: (MoveClassification.BLUNDER, 0.05, "Bd3", None, []),       # White Blunder (no tactical facts)
         13: (MoveClassification.BLUNDER, 0.01, "Bd3", None, []),       # White Blunder
+        14: (MoveClassification.MISTAKE, 0.60, "Qh4", None, []),       # Black Mistake (non-capturing best_move)
         17: (MoveClassification.INACCURACY, 0.35, "Nf5", None, []),    # White Inaccuracy
         18: (MoveClassification.BLUNDER, 0.00, "d5", None, []),        # Black Blunder (opponent)
         19: (MoveClassification.BLUNDER, 0.00, "Nxg7+", None, []),     # White Blunder initiating e7 exchange
         20: (MoveClassification.BEST, 1.00, "Qxe7+", None, []),        # Black recapture
         21: (MoveClassification.BEST, 0.00, "Nxe7", None, []),         # White recapture (Best, loss=0.0)
         22: (MoveClassification.BEST, 1.00, "Kxe7", None, []),         # Black recapture
+        65: (MoveClassification.BLUNDER, 0.00, "Rb7", None, []),       # White Blunder (non-capturing best_move)
         66: (MoveClassification.EXCELLENT, 0.96, "Nxc7", None, []),    # Black capture sets prev_exp=0.96
-        67: (MoveClassification.EXCELLENT, 0.00, "Rxc7", None, []),    # White Excellent with loss=0.04 >= 0.04
+        67: (MoveClassification.EXCELLENT, 0.00, "Rxc7", None, []),    # White Excellent (excluded in default)
         116: (MoveClassification.BEST, 1.00, "Rb4+", 1, ["Ka5", "Qa3#"]),
         117: (MoveClassification.BEST, 0.00, "Ka5", -1, ["Qa3#"]),
         118: (MoveClassification.BEST, 1.00, "Qa3#", 1, ["Ka6", "Ra4#"]),
@@ -933,12 +937,18 @@ def test_analyze_reference_pgn_default_filtering_vs_verbose(
         def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
             return None
 
-        def evaluate_move(self, board: object, move: object) -> MoveEvaluation:
+        def evaluate_move(self, board: chess.Board, move: chess.Move) -> MoveEvaluation:
             self.ply += 1
             cls, exp, best_san, score_mate, pv = ply_evals.get(
                 self.ply,
                 (MoveClassification.BEST, 0.50, None, None, []),
             )
+            best_uci: str | None = None
+            if best_san is not None:
+                try:
+                    best_uci = board.parse_san(best_san).uci()
+                except ValueError:
+                    best_uci = None
             return MoveEvaluation(
                 score_cp=None if score_mate is not None else 0,
                 score_mate=score_mate,
@@ -947,7 +957,7 @@ def test_analyze_reference_pgn_default_filtering_vs_verbose(
                 wdl_loss=1.0 - exp,
                 eval_expectation=exp,
                 best_move_san=best_san,
-                best_move_uci=None,
+                best_move_uci=best_uci,
                 classification=cls,
                 pv=pv,
             )
@@ -965,52 +975,63 @@ def test_analyze_reference_pgn_default_filtering_vs_verbose(
     assert ret_default == 0
     assert "for A_french_man [White]" in out_default
 
-    # Meaningful White moves at/after out_of_book_ply=5 are included
-    assert "Ply  5 (d4)" in out_default
-    assert "Ply  7 (Nxd4)" in out_default
-    assert "Ply  9 (Bb5)" in out_default
-    assert "Ply 11 (Bc4)" in out_default
-    assert "Ply 13 (Qd3)" in out_default
-    assert "Ply 17 (Nf5)" in out_default
-    assert "Ply 19 (Qxe7+)" in out_default
-    assert "Ply 67 (Rxg5)" in out_default
+    # Meaningful White moves (Great Move / Inaccuracy / Mistake / Blunder) at/after out_of_book_ply=5
+    assert "Ply  5 (3. d4) [Great Move]" in out_default
+    assert "Ply  9 (5. Bb5) [Mistake]" in out_default
+    assert "Ply 11 (6. Bc4) [Blunder]" in out_default
+    assert "Ply 13 (7. Qd3) [Blunder]" in out_default
+    assert "Ply 17 (9. Nf5) [Inaccuracy]" in out_default
+    assert "Ply 19 (10. Qxe7+) [Blunder]" in out_default
+    assert "Ply 65 (33. Rcc7) [Blunder]" in out_default
+    # Accurate capture SANs (never non-capturing best_move SANs)
+    assert "Missed free piece: opponent left hanging pawn on g7 (Nxg7+), played Qxe7+" in out_default
+    assert "pawn on c4 (Nxg7+)" not in out_default
+    assert "Missed free piece: opponent left hanging knight on b5 (Rxb5), played Rcc7" in out_default
+    assert "knight on b5 (Rb7)" not in out_default
 
-    # Low-impact opening moves (< out_of_book_ply=5) are suppressed
-    assert "Ply  1 (e4)" not in out_default
-    assert "Ply  3 (Nf3)" not in out_default
-    assert "Ply  4 (Nf6)" not in out_default
+    # Low-impact opening moves (< out_of_book_ply=5) and non-meaningful Good/Excellent/Best moves are suppressed
+    assert "Ply  1 (1. e4)" not in out_default
+    assert "Ply  3 (2. Nf3)" not in out_default
+    assert "Ply  4 (2... Nf6)" not in out_default
+    assert "Ply  7 (4. Nxd4)" not in out_default
+    assert "Ply 67 (34. Rxg5)" not in out_default
 
     # Opponent (Black) moves and zero-impact Best moves are suppressed
-    assert "Ply 18 (bxc4)" not in out_default
-    assert "Ply 21 (Nxe7)" not in out_default
-    assert "Ply 117 (Ka5)" not in out_default
-    assert "Ply 118 (Qb1)" not in out_default
+    assert "Ply 14 (7... Nc5)" not in out_default
+    assert "Ply 18 (9... bxc4)" not in out_default
+    assert "Ply 21 (11. Nxe7)" not in out_default
+    assert "Ply 117 (59. Ka5)" not in out_default
+    assert "Ply 118 (59... Qb1)" not in out_default
     assert "undefended" not in out_default.lower()
 
-    # 2. --verbose shows opening book moves, opponent moves, and mate attribution cleanly
-    ret_verbose = main([
-        "analyze",
-        "--pgn", REFERENCE_PGN,
-        "--player", "A_french_man",
-        "--engine", "mock-sf",
-        "--verbose",
-    ])
-    out_verbose = capsys.readouterr().out
-    assert ret_verbose == 0
-    assert "verbose" in out_verbose
-    assert "Ply  3 (Nf3)" in out_verbose
-    assert "Ply  4 (Nf6)" in out_verbose
-    assert "Ply 18 (bxc4)" in out_verbose
-    assert "Ply 117 (Ka5)" in out_verbose
-    assert "Allowed mate in 1: Black can deliver checkmate with Qa3#" in out_verbose
-    assert "Ply 118 (Qb1)" in out_verbose
-    assert "Missed checkmate: Black could have played Qa3# instead of Qb1" in out_verbose
-    assert "Ply 119 (Ka6)" in out_verbose
-    assert "Allowed mate in 1: Black can deliver checkmate with Ra4#" in out_verbose
-    assert "Captured hanging queen on e7" not in out_verbose
-    assert "undefended" not in out_verbose.lower()
+    # 2. Both --verbose and --all-plies show full both-sides highlights with accurate ply SANs & mate attribution
+    for flag in ("--verbose", "--all-plies"):
+        ret_verbose = main([
+            "analyze",
+            "--pgn", REFERENCE_PGN,
+            "--player", "A_french_man",
+            "--engine", "mock-sf",
+            flag,
+        ])
+        out_verbose = capsys.readouterr().out
+        assert ret_verbose == 0
+        assert "verbose/all-plies" in out_verbose
+        assert "Ply  3 (2. Nf3)" in out_verbose
+        assert "Ply  4 (2... Nf6)" in out_verbose
+        assert "Ply 14 (7... Nc5)" in out_verbose
+        assert "Missed free piece: opponent left hanging bishop on c4 (bxc4), played Nc5" in out_verbose
+        assert "bishop on c4 (Qh4)" not in out_verbose
+        assert "Ply 18 (9... bxc4)" in out_verbose
+        assert "Ply 117 (59. Ka5)" in out_verbose
+        assert "Allowed mate in 1: Black can deliver checkmate with Qa3#" in out_verbose
+        assert "Ply 118 (59... Qb1)" in out_verbose
+        assert "Missed checkmate: Black could have played Qa3# instead of Qb1" in out_verbose
+        assert "Ply 119 (60. Ka6)" in out_verbose
+        assert "Allowed mate in 1: Black can deliver checkmate with Ra4#" in out_verbose
+        assert "Captured hanging queen on e7" not in out_verbose
+        assert "undefended" not in out_verbose.lower()
 
-    # 3. CHESSCOM_USER targeting Black (Itz_Dko) filters default highlights to Black moves
+    # 3. CHESSCOM_USER targeting Black (Itz_Dko) filters default highlights to Black's meaningful moves
     monkeypatch.setenv("CHESSCOM_USER", "Itz_Dko")
     ret_black = main([
         "analyze",
@@ -1020,7 +1041,9 @@ def test_analyze_reference_pgn_default_filtering_vs_verbose(
     out_black = capsys.readouterr().out
     assert ret_black == 0
     assert "for Itz_Dko [Black]" in out_black
-    assert "Ply 18 (bxc4)" in out_black
-    assert "Ply 13 (Qd3)" not in out_black
-    assert "Ply  4 (Nf6)" not in out_black
+    assert "Ply 14 (7... Nc5)" in out_black
+    assert "Ply 18 (9... bxc4)" in out_black
+    assert "Ply 13 (7. Qd3)" not in out_black
+    assert "Ply  4 (2... Nf6)" not in out_black
+
 

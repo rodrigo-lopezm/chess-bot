@@ -413,6 +413,19 @@ def _move_color(move: EvaluatedMove) -> chess.Color:
         return chess.WHITE if move.ply % 2 == 1 else chess.BLACK
 
 
+def _format_move_label(move: EvaluatedMove) -> str:
+    """Format a move with fullmove number and side dots (e.g. ``3. d4`` or ``59... Qb1``)."""
+    try:
+        board = chess.Board(move.fen_before)
+        fullmove = board.fullmove_number
+        is_white = board.turn == chess.WHITE
+    except ValueError:
+        fullmove = (move.ply + 1) // 2
+        is_white = move.ply % 2 == 1
+    sep = "." if is_white else "..."
+    return f"{fullmove}{sep} {move.move_san}"
+
+
 def _is_before_out_of_book(ply: int, opening_match: object) -> bool:
     """Return True if ``ply`` falls before the game left opening theory."""
     out_of_book_ply = getattr(opening_match, "out_of_book_ply", None)
@@ -435,12 +448,14 @@ def _select_tactical_highlights(
 
     In default mode (``verbose=False``):
     - Filters to ``user_color`` moves when the target user's side is known.
-    - Requires meaningful impact (``Inaccuracy``, ``Mistake``, ``Blunder``,
-      ``Great Move``, or ``win_prob_loss >= 0.04``) when engine evaluation is present.
+    - When engine classification is present, highlights meaningful moments
+      (``Inaccuracy``, ``Mistake``, ``Blunder``, ``Great Move``); when
+      classification is absent, falls back to ``win_prob_loss >= 0.04`` or
+      tactical facts.
     - Suppresses low-impact opening moves before ``out_of_book_ply``.
 
-    In verbose mode (``verbose=True``), includes all moves with tactical facts or
-    meaningful engine impact across both sides and all plies.
+    In verbose / all-plies mode (``verbose=True``), includes all moves with
+    tactical facts or meaningful engine impact across both sides and all plies.
     """
     moves = sorted(game.moves, key=lambda m: m.ply)
     highlights: list[tuple[EvaluatedMove, Optional[float]]] = []
@@ -450,7 +465,6 @@ def _select_tactical_highlights(
         win_prob_loss = compute_move_eval_loss(move, prev_move)
         prev_move = move
 
-        has_eval = move.classification is not None or win_prob_loss is not None
         is_high_loss = (
             win_prob_loss is not None
             and win_prob_loss >= MIN_HIGHLIGHT_WIN_PROB_LOSS - 1e-9
@@ -467,11 +481,14 @@ def _select_tactical_highlights(
             continue
 
         if _is_before_out_of_book(move.ply, opening_match):
-            if not (is_error_class or is_high_loss):
+            if not (is_error_class or (move.classification is None and is_high_loss)):
                 continue
 
-        if has_eval:
-            if is_meaningful_class or is_high_loss:
+        if move.classification is not None:
+            if is_meaningful_class:
+                highlights.append((move, win_prob_loss))
+        elif win_prob_loss is not None:
+            if is_high_loss:
                 highlights.append((move, win_prob_loss))
         elif move.tactical_facts:
             highlights.append((move, win_prob_loss))
@@ -525,19 +542,23 @@ def _print_analyzed_game(
             print("Engine Evaluation: Not run (pass --engine or set STOCKFISH_PATH to enable Stockfish)")
 
     if verbose:
-        print(f"\nTactical Highlights ({len(highlights)} move(s), verbose):")
+        print(f"\nTactical Highlights ({len(highlights)} move(s), verbose/all-plies):")
     elif user_color is not None:
         side_label = "White" if user_color == chess.WHITE else "Black"
         player_label = game.white if user_color == chess.WHITE else game.black
         print(
             f"\nTactical Highlights ({len(highlights)} move(s) for {player_label} "
-            f"[{side_label}]; pass --verbose for all):"
+            f"[{side_label}]; pass --verbose / --all-plies for all):"
         )
     else:
-        print(f"\nTactical Highlights ({len(highlights)} critical move(s); pass --verbose for all):")
+        print(
+            f"\nTactical Highlights ({len(highlights)} critical move(s); "
+            f"pass --verbose / --all-plies for all):"
+        )
 
     if highlights:
         for move, win_prob_loss in highlights:
+            move_label = _format_move_label(move)
             cls_part = f" [{move.classification.value}]" if move.classification else ""
             loss_part = (
                 f" (win_prob_loss={win_prob_loss:.2f})"
@@ -550,11 +571,11 @@ def _print_analyzed_game(
                 else ""
             )
             if move.tactical_facts:
-                print(f"  Ply {move.ply:2d} ({move.move_san}){cls_part}{loss_part}{best_part}:")
+                print(f"  Ply {move.ply:2d} ({move_label}){cls_part}{loss_part}{best_part}:")
                 for fact in move.tactical_facts:
                     print(f"    * {fact}")
             else:
-                print(f"  Ply {move.ply:2d} ({move.move_san}){cls_part}{loss_part}{best_part}")
+                print(f"  Ply {move.ply:2d} ({move_label}){cls_part}{loss_part}{best_part}")
     else:
         print("  None detected.")
 
@@ -1142,6 +1163,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument(
         "-v",
         "--verbose",
+        "--all-plies",
+        dest="verbose",
         action="store_true",
         help="Show all tactical/critical highlights across both sides including opening book moves",
     )
