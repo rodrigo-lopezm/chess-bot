@@ -45,7 +45,7 @@ class ChessComClient:
 
     def fetch_games(self, username: str, limit: int | None = None) -> list[str]:
         """Fetch archived PGNs newest-first, optionally stopping at `limit` games."""
-        normalized_username = username.strip()
+        normalized_username = username.strip().lower()
         if not normalized_username:
             raise ValueError("username must not be empty")
         if limit is not None and limit < 1:
@@ -57,6 +57,7 @@ class ChessComClient:
         with httpx.Client(
             timeout=self.timeout,
             headers={"User-Agent": "chess-bot/0.1 (public game analysis)"},
+            follow_redirects=True,
         ) as client:
             return self._fetch_games(client, normalized_username, limit)
 
