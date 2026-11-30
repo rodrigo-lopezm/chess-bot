@@ -426,3 +426,87 @@ def test_find_opening_deviation_rare_unlisted_move_and_in_book_cap() -> None:
 
     # compute_params_hash is deterministic regardless of dict insertion order
     assert compute_params_hash({"b": "2", "a": "1"}) == compute_params_hash({"a": "1", "b": "2"})
+
+
+def test_lichess_token_bearer_header_injection_and_401_handling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Send Authorization: Bearer <token> when LICHESS_TOKEN/token is set and explain HTTP 401 clearly."""
+    seen_headers: list[httpx.Headers] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers)
+        return httpx.Response(200, json=_masters_payload(white=10, draws=5, black=5))
+
+    # 1. No token set -> no Authorization header
+    client_no_token = LichessExplorerClient(
+        http_client=httpx.Client(transport=httpx.MockTransport(ok_handler))
+    )
+    client_no_token.query_lichess(chess.STARTING_FEN)
+    assert "authorization" not in seen_headers[-1]
+
+    # 2. LICHESS_TOKEN from environment -> injects Authorization: Bearer <token>
+    monkeypatch.setenv("LICHESS_TOKEN", "  lip_env_token_123  ")
+    client_env = LichessExplorerClient(
+        http_client=httpx.Client(transport=httpx.MockTransport(ok_handler))
+    )
+    client_env.query_lichess(chess.STARTING_FEN)
+    assert seen_headers[-1]["authorization"] == "Bearer lip_env_token_123"
+
+    # 3. Explicit token argument overrides environment variable
+    client_explicit = LichessExplorerClient(
+        token="lip_override_999",
+        http_client=httpx.Client(transport=httpx.MockTransport(ok_handler)),
+    )
+    client_explicit.query_lichess(chess.STARTING_FEN)
+    assert seen_headers[-1]["authorization"] == "Bearer lip_override_999"
+
+    # 4. Explicit empty token suppresses env token
+    client_suppressed = LichessExplorerClient(
+        token="",
+        http_client=httpx.Client(transport=httpx.MockTransport(ok_handler)),
+    )
+    client_suppressed.query_lichess(chess.STARTING_FEN)
+    assert "authorization" not in seen_headers[-1]
+
+    # 5. Default httpx.Client also receives Authorization header from LICHESS_TOKEN
+    captured_default_headers: dict[str, str] = {}
+
+    class DummyClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured_default_headers.update(kwargs.get("headers") or {})
+
+        def __enter__(self) -> DummyClient:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def get(self, url: str, params: dict[str, str]) -> httpx.Response:
+            return httpx.Response(
+                200,
+                request=httpx.Request("GET", url, params=params),
+                json=_masters_payload(white=10, draws=5, black=5),
+            )
+
+    with monkeypatch.context() as mp:
+        mp.setattr("chess_bot.explorer.httpx.Client", DummyClient)
+        LichessExplorerClient().query_lichess(chess.STARTING_FEN)
+    assert captured_default_headers["Authorization"] == "Bearer lip_env_token_123"
+
+    # 6. HTTP 401 raises clear ExplorerError explaining LICHESS_TOKEN in .env or Masters fallback
+    def handler_401(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="Unauthorized")
+
+    client_401 = LichessExplorerClient(
+        http_client=httpx.Client(transport=httpx.MockTransport(handler_401))
+    )
+    with pytest.raises(ExplorerError) as exc_info:
+        client_401.query_lichess(chess.STARTING_FEN)
+    msg = str(exc_info.value)
+    assert "401" in msg
+    assert "/lichess" in msg
+    assert "LICHESS_TOKEN" in msg
+    assert ".env" in msg
+    assert "Masters" in msg
+

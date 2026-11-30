@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import os
 from typing import Any, Mapping, Optional, Protocol, Sequence
 
 import chess
@@ -349,12 +350,16 @@ class LichessExplorerClient:
         *,
         timeout: float = 15.0,
         user_agent: str = DEFAULT_USER_AGENT,
+        token: Optional[str] = None,
         http_client: Optional[httpx.Client] = None,
         cache: Optional[ExplorerCache] = None,
     ) -> None:
-        """Create an Explorer client with optional injected ``httpx.Client`` and cache."""
+        """Create an Explorer client with optional Bearer token, ``httpx.Client``, and cache."""
         self.timeout = timeout
         self.user_agent = user_agent
+        resolved_token = token if token is not None else os.environ.get("LICHESS_TOKEN")
+        cleaned_token = (resolved_token or "").strip()
+        self.token: Optional[str] = cleaned_token or None
         self._http_client = http_client
         self._cache = cache
 
@@ -457,6 +462,16 @@ class LichessExplorerClient:
             top_games=top_games,
         )
 
+    def _build_headers(self) -> dict[str, str]:
+        """Build default HTTP headers including optional Bearer authorization."""
+        headers = {
+            "User-Agent": self.user_agent,
+            "Accept": "application/json",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        return headers
+
     def _fetch_json(
         self,
         endpoint: str,
@@ -464,11 +479,19 @@ class LichessExplorerClient:
     ) -> dict[str, Any]:
         """Execute a GET request against Lichess Explorer with graceful error handling."""
         if self._http_client is not None:
-            return self._do_get(self._http_client, endpoint, params)
+            auth_headers = (
+                {"Authorization": f"Bearer {self.token}"} if self.token else None
+            )
+            return self._do_get(
+                self._http_client,
+                endpoint,
+                params,
+                headers=auth_headers,
+            )
 
         with httpx.Client(
             timeout=self.timeout,
-            headers={"User-Agent": self.user_agent, "Accept": "application/json"},
+            headers=self._build_headers(),
             follow_redirects=True,
         ) as client:
             return self._do_get(client, endpoint, params)
@@ -478,12 +501,23 @@ class LichessExplorerClient:
         client: httpx.Client,
         endpoint: str,
         params: Mapping[str, str],
+        *,
+        headers: Optional[Mapping[str, str]] = None,
     ) -> dict[str, Any]:
         """Perform the HTTP GET and translate transport/status errors into ExplorerError."""
         try:
-            response = client.get(endpoint, params=params)
+            if headers:
+                response = client.get(endpoint, params=params, headers=dict(headers))
+            else:
+                response = client.get(endpoint, params=params)
         except httpx.RequestError as exc:
             raise ExplorerError(f"Lichess Explorer network error: {exc}") from exc
+
+        if response.status_code == 401:
+            raise ExplorerError(
+                "Lichess Opening Explorer returned HTTP 401 Unauthorized: "
+                "the /lichess endpoint requires LICHESS_TOKEN in .env (or switch to Masters)."
+            )
 
         if response.status_code == 429:
             retry_header = response.headers.get("Retry-After")
