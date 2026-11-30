@@ -106,6 +106,18 @@ uv run python -m chess_bot.cli explore --game-id "<GAME_ID>" --source masters
 uv run python -m chess_bot.cli explore --game-id "<GAME_ID>" --json
 ```
 
+### Local Web UI (`serve`)
+
+```sh
+# Launch the local FastAPI Web UI (Analyze board + eval/entropy chart, SM-2 Train board, Profile dashboard)
+uv run python -m chess_bot.cli serve
+
+# Bind to a custom host, port, or SQLite database path
+uv run python -m chess_bot.cli serve --host 127.0.0.1 --port 8080 --db data/chess_bot.db
+```
+
+Then open `http://127.0.0.1:8000` in your browser. Use `←` / `→` / `Home` / `End` keys to step through moves and `F` to flip the board.
+
 ### Manage SQLite Storage (`db`)
 
 ```sh
@@ -127,7 +139,7 @@ Pass `--db /path/to/custom.db` or set `CHESS_BOT_DB_PATH` to override the defaul
 | :--- | :--- | :--- |
 | **Phase 1 (Basic)** | Chess.com public API PGN ingestion, `[%clk]` clock parsing, Stockfish UCI evaluation, WDL-based move classification | ✅ Completed |
 | **Phase 2 (Necessary)** | SQLite persistence (`data/chess_bot.db`), EPD-keyed ECO opening & transposition detection, deterministic tactical fact extraction (hanging pieces, forks, pins, allowed mates, missed blunders), integrated CLI | ✅ Completed |
-| **Phase 3 (Useful)** | Time-pressure modeling ($P_t$), move time anomalies, Shannon positional entropy (`multipv=5`), SQLite/CLI persistence, local FastAPI + Chessground web UI | 🚧 Core Math & CLI Done (Web UI Pending) |
+| **Phase 3 (Useful)** | Time-pressure modeling ($P_t$), move time anomalies, Shannon positional entropy (`multipv=5`), SQLite/CLI persistence, local FastAPI dark-mode Web UI (`serve` CLI) | ✅ Completed |
 | **Phase 4 (Optimistic)** | Bayesian phase skill profile, logistic panic-threshold regression, tilt/fatigue streak detection, top Elo leaks, SM-2 blunder puzzle trainer (`profile` & `train` CLI) | ✅ Completed |
 | **Phase 5 (Incredible)** | Lichess Opening Explorer comparison (`masters` & `lichess`), opening deviation detection, GM model game retrieval, SQLite `explorer_cache`, `explore` CLI | ✅ Completed |
 | **Phase 6 (Magnificent)** | Grounded AI Coach explanations backed by deterministic board facts, Stockfish PV, and user profile stats | ⏳ Pending |
