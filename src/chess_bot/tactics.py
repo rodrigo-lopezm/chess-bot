@@ -133,7 +133,12 @@ def get_hanging_pieces(
             reason = f"attacked by lower value {atk_name} on {chess.square_name(lowest_attacker_sq)}"
         elif len(attackers) > len(defenders) and min_atk_val <= val:
             is_hanging = True
-            reason = f"insufficiently defended ({len(attackers)} attackers vs {len(defenders)} defenders)"
+            atk_label = "attacker" if len(attackers) == 1 else "attackers"
+            def_label = "defender" if len(defenders) == 1 else "defenders"
+            reason = (
+                f"insufficiently defended "
+                f"({len(attackers)} {atk_label} vs {len(defenders)} {def_label})"
+            )
 
         if is_hanging:
             hanging_pieces.append(
@@ -371,70 +376,166 @@ def get_pins(
     return pins
 
 
+def _color_name(color: chess.Color) -> str:
+    """Return the human-readable side label for a chess.Color."""
+    return "White" if color == chess.WHITE else "Black"
+
+
+def get_mate_in_1_moves(board: chess.Board) -> list[chess.Move]:
+    """Return all legal moves for ``board.turn`` that deliver immediate checkmate."""
+    if board.is_checkmate() or board.is_stalemate():
+        return []
+    mate_moves: list[chess.Move] = []
+    for move in board.legal_moves:
+        board.push(move)
+        is_mate = board.is_checkmate()
+        board.pop()
+        if is_mate:
+            mate_moves.append(move)
+    return mate_moves
+
+
+def _format_mate_san(board: chess.Board, move: chess.Move) -> str:
+    """Format a checkmating move on ``board`` in SAN guaranteed to end with ``#``."""
+    san = board.san(move)
+    return san if san.endswith("#") else f"{san}#"
+
+
+def _parse_pv_move(board: chess.Board, move_str: str) -> Optional[chess.Move]:
+    """Parse a single UCI or SAN move string if legal on ``board``."""
+    try:
+        try:
+            move = board.parse_uci(move_str)
+        except ValueError:
+            move = board.parse_san(move_str)
+    except ValueError:
+        return None
+    return move if move in board.legal_moves else None
+
+
+def _captured_piece_value(board_before: chess.Board, move: chess.Move) -> int:
+    """Return the static value of the piece captured by ``move`` (0 if non-capture)."""
+    if not board_before.is_capture(move):
+        return 0
+    if board_before.is_en_passant(move):
+        return PIECE_VALUES[chess.PAWN]
+    captured = board_before.piece_at(move.to_square)
+    return PIECE_VALUES[captured.piece_type] if captured is not None else 0
+
+
+def _previous_capture_square(
+    board_before: chess.Board,
+    previous_move: Optional[chess.Move] = None,
+    previous_was_capture: Optional[bool] = None,
+) -> Optional[chess.Square]:
+    """Return the destination square if the immediately preceding move was a capture."""
+    if board_before.move_stack:
+        prev_board = board_before.copy()
+        last_move = prev_board.pop()
+        if previous_move is None or previous_move == last_move:
+            was_capture = (
+                prev_board.is_capture(last_move)
+                if previous_was_capture is None
+                else previous_was_capture
+            )
+            return last_move.to_square if was_capture else None
+
+    if previous_move is not None and previous_was_capture is True:
+        return previous_move.to_square
+    return None
+
+
+def _format_hanging_fact(prefix: str, hp: HangingPiece) -> str:
+    """Format a hanging-piece fact string without tautological 'undefended' suffixes."""
+    base = f"{prefix} {hp.piece_name} on {hp.square_name}"
+    if hp.reason == "undefended":
+        return base
+    return f"{base}: {hp.reason}"
+
+
 def detect_allowed_mate(
     board: chess.Board,
     score_mate: Optional[int] = None,
     pv: Optional[Sequence[str]] = None,
+    *,
+    perspective: Optional[chess.Color] = None,
 ) -> list[str]:
-    """Detect if the side to move has an immediate mate-in-1 or forced PV mate against opponent.
+    """Detect if the side to move on ``board`` can deliver mate-in-1 or forced mate.
 
-    When called on board_after (opponent to move after player's move), this detects
-    whether the player's move allowed the opponent to deliver mate.
+    When called on ``board_after`` (opponent to move after a player's move), this
+    detects whether the player's move left the opponent (``board.turn``) with an
+    immediate mate-in-1 or forced checkmate against ``not board.turn``.
 
     Args:
         board: The board position (typically right after the move was made).
-        score_mate: Optional engine mate score (mate in N).
-        pv: Optional principal variation move list (SAN or UCI).
+        score_mate: Optional engine mate score (mate in N). Interpreted from
+            ``perspective`` if provided, otherwise from ``board.turn``'s POV.
+        pv: Optional principal variation move list (SAN or UCI) starting from ``board``.
+        perspective: Optional color whose POV ``score_mate`` uses. Defaults to ``board.turn``.
 
     Returns:
         List of human-readable fact strings describing allowed checkmates.
     """
+    if board.is_checkmate() or board.is_stalemate():
+        return []
+
     facts: list[str] = []
+    attacker_color = board.turn
+    attacker_name = _color_name(attacker_color)
 
-    # 1. Immediate mate-in-1 check
-    for m in board.legal_moves:
-        board.push(m)
-        is_mate = board.is_checkmate()
-        board.pop()
-        if is_mate:
-            mate_san = board.san(m)
-            if not mate_san.endswith("#"):
-                mate_san += "#"
-            facts.append(
-                f"Allowed mate in 1: opponent can deliver checkmate with {mate_san}"
-            )
-            break
+    # 1. Immediate mate-in-1 check for the side actually to move on `board`
+    mate_in_1_moves = get_mate_in_1_moves(board)
+    if mate_in_1_moves:
+        preferred = mate_in_1_moves[0]
+        if pv:
+            pv_first = _parse_pv_move(board, pv[0])
+            if pv_first is not None and pv_first in mate_in_1_moves:
+                preferred = pv_first
+        mate_san = _format_mate_san(board, preferred)
+        facts.append(
+            f"Allowed mate in 1: {attacker_name} can deliver checkmate with {mate_san}"
+        )
+        return facts
 
-    # 2. PV simulation for mate detection
-    if pv and not facts:
+    # 2. PV simulation for forced mate detection
+    pv_proves_defender_mates = False
+    if pv:
         sim_board = board.copy()
         mate_ply: Optional[int] = None
+        mating_color: Optional[chess.Color] = None
         for i, move_str in enumerate(pv):
-            try:
-                try:
-                    m = sim_board.parse_uci(move_str)
-                except ValueError:
-                    m = sim_board.parse_san(move_str)
-                if m not in sim_board.legal_moves:
-                    break
-                sim_board.push(m)
-                if sim_board.is_checkmate():
-                    mate_ply = i + 1
-                    break
-            except Exception:
+            m = _parse_pv_move(sim_board, move_str)
+            if m is None:
+                break
+            mover_color = sim_board.turn
+            sim_board.push(m)
+            if sim_board.is_checkmate():
+                mate_ply = i + 1
+                mating_color = mover_color
                 break
 
-        if mate_ply is not None:
-            # If mate_ply is odd, side to move (opponent) delivers mate
-            moves_to_mate = (mate_ply + 1) // 2
-            if mate_ply % 2 == 1:
-                facts.append(f"Allowed forced mate in {moves_to_mate}")
+        if mate_ply is not None and mating_color is not None:
+            if mating_color == attacker_color:
+                moves_to_mate = (mate_ply + 1) // 2
+                facts.append(
+                    f"Allowed forced mate in {moves_to_mate}: {attacker_name} can force checkmate"
+                )
+                return facts
+            pv_proves_defender_mates = True
 
     # 3. Direct score_mate fallback if PV wasn't provided or didn't reach mate
-    if not facts and score_mate is not None:
-        # If score_mate > 0 from perspective of side to move in board, opponent has forced mate
-        if score_mate > 0:
-            facts.append(f"Allowed forced mate in {score_mate}")
+    if not pv_proves_defender_mates and score_mate is not None:
+        attacker_score_mate = (
+            -score_mate
+            if perspective is not None and perspective != attacker_color
+            else score_mate
+        )
+        # Note: mate-in-1 is exhaustively decided by check 1 above; only trust
+        # score_mate fallback for multi-move forced mates (> 1).
+        if attacker_score_mate > 1:
+            facts.append(
+                f"Allowed forced mate in {attacker_score_mate}: {attacker_name} can force checkmate"
+            )
 
     return facts
 
@@ -452,7 +553,7 @@ def detect_missed_blunder(
     """Detect if the played move missed an opponent blunder or tactical punish.
 
     Checks:
-    1. Missed checkmate in 1 (player had mate in 1 but did not play it).
+    1. Missed checkmate in 1 (side to move on ``board_before`` had mate in 1).
     2. Missed free/hanging piece left by opponent on the previous turn.
     3. Missed engine tactical punish (advantage dropped significantly or missed best move).
 
@@ -460,41 +561,42 @@ def detect_missed_blunder(
         board_before: The board position before the move was played (player's turn).
         move: The move actually played.
         best_move: The engine's recommended best move.
-        score_cp_before: Centipawn score before the move.
-        score_cp_after: Centipawn score after the move.
-        score_mate_before: Mate score before the move.
-        score_mate_after: Mate score after the move.
+        score_cp_before: Centipawn score before the move (mover POV).
+        score_cp_after: Centipawn score after the move (mover POV).
+        score_mate_before: Mate score before the move (mover POV).
+        score_mate_after: Mate score after the move (mover POV).
         pv: Principal variation from the engine.
 
     Returns:
         List of human-readable fact strings describing missed blunders.
     """
-    if best_move is not None and move == best_move:
-        # Player executed the best move; did not miss the blunder
-        return []
-
     facts: list[str] = []
     player_color = board_before.turn
     enemy_color = not player_color
+    player_name = _color_name(player_color)
 
-    # 1. Missed mate in 1
-    mate_in_1_moves: list[chess.Move] = []
-    for m in board_before.legal_moves:
-        board_before.push(m)
-        is_mate = board_before.is_checkmate()
-        board_before.pop()
-        if is_mate:
-            mate_in_1_moves.append(m)
+    # 1. Mate-in-1 check for the side actually to move on `board_before`
+    mate_in_1_moves = get_mate_in_1_moves(board_before)
+    if move in mate_in_1_moves:
+        # Player delivered checkmate; nothing was missed.
+        return []
 
-    if mate_in_1_moves and move not in mate_in_1_moves:
-        best_mate_san = board_before.san(mate_in_1_moves[0])
-        if not best_mate_san.endswith("#"):
-            best_mate_san += "#"
+    if mate_in_1_moves:
+        preferred = (
+            best_move
+            if best_move is not None and best_move in mate_in_1_moves
+            else mate_in_1_moves[0]
+        )
+        best_mate_san = _format_mate_san(board_before, preferred)
         played_san = board_before.san(move)
         facts.append(
-            f"Missed checkmate: could have played {best_mate_san} instead of {played_san}"
+            f"Missed checkmate: {player_name} could have played {best_mate_san} instead of {played_san}"
         )
         return facts
+
+    if best_move is not None and move == best_move:
+        # Player executed the best move; did not miss the blunder
+        return []
 
     # 2. Missed hanging piece left by opponent
     opponent_hanging = get_hanging_pieces(board_before, color=enemy_color)
@@ -540,7 +642,7 @@ def detect_missed_blunder(
             or (
                 score_mate_before is not None
                 and score_mate_before > 0
-                and (score_mate_after is None or score_mate_after <= 0)
+                and (score_mate_after is None or score_mate_after < 0)
             )
         )
 
@@ -564,15 +666,18 @@ def extract_tactical_facts(
     score_mate_before: Optional[int] = None,
     score_mate_after: Optional[int] = None,
     pv: Optional[Sequence[str]] = None,
+    *,
+    previous_move: Optional[chess.Move] = None,
+    previous_was_capture: Optional[bool] = None,
 ) -> list[str]:
     """Extract deterministic tactical board facts for an evaluated move.
 
     Aggregates:
     - Tactical fork creation by the moved piece
     - Tactical pin creation by the moved piece
-    - Capturing a hanging enemy piece
-    - Blundering a friendly piece (leaving it hanging)
-    - Allowing checkmate / mate threats
+    - Capturing a hanging enemy piece (excluding recaptures in multi-move exchanges)
+    - Blundering a friendly piece (leaving it hanging, without exchange/tautology noise)
+    - Allowing checkmate / mate threats (attributed to the side delivering mate)
     - Missing opponent blunders
 
     Args:
@@ -580,11 +685,15 @@ def extract_tactical_facts(
         move: Move made.
         board_after: Position after the move (computed automatically if None).
         best_move: Stockfish best move in board_before.
-        score_cp_before: Centipawn score before move.
-        score_cp_after: Centipawn score after move.
-        score_mate_before: Mate score before move.
-        score_mate_after: Mate score after move.
+        score_cp_before: Centipawn score before move (mover POV).
+        score_cp_after: Centipawn score after move (mover POV).
+        score_mate_before: Mate score before move (mover POV).
+        score_mate_after: Mate score after move (mover POV).
         pv: Stockfish principal variation after move.
+        previous_move: Optional immediately preceding move (auto-detected from
+            ``board_before.move_stack`` when omitted).
+        previous_was_capture: Optional flag indicating whether ``previous_move``
+            was a capture when ``board_before.move_stack`` is empty.
 
     Returns:
         List of human-readable tactical fact strings.
@@ -602,12 +711,33 @@ def extract_tactical_facts(
         chess.piece_name(moved_piece.piece_type) if moved_piece else "piece"
     )
 
+    is_capture = board_before.is_capture(move)
+    prev_capture_sq = _previous_capture_square(
+        board_before,
+        previous_move=previous_move,
+        previous_was_capture=previous_was_capture,
+    )
+    is_exchange_recapture = (
+        is_capture
+        and prev_capture_sq is not None
+        and move.to_square == prev_capture_sq
+    )
+    moved_piece_val = PIECE_VALUES[moved_piece.piece_type] if moved_piece else 0
+    captured_piece_val = _captured_piece_value(board_before, move) if is_capture else 0
+    is_equal_or_winning_capture = is_capture and captured_piece_val >= moved_piece_val
+    delivered_checkmate = board_after.is_checkmate()
+
     # 1. Did the move capture a hanging enemy piece?
-    hanging_before = get_hanging_pieces(board_before, color=enemy_color)
-    for hp in hanging_before:
-        if move.to_square == hp.square:
-            facts.append(f"Captured hanging {hp.piece_name} on {hp.square_name}")
-            break
+    # Suppress duplicate capture noise during consecutive recaptures on the same square.
+    if not is_exchange_recapture:
+        hanging_before = get_hanging_pieces(board_before, color=enemy_color)
+        for hp in hanging_before:
+            if move.to_square == hp.square:
+                facts.append(f"Captured hanging {hp.piece_name} on {hp.square_name}")
+                break
+
+    if delivered_checkmate:
+        return facts
 
     # 2. Did the move execute a tactical fork?
     forks_after = get_forks(board_after, color=player_color)
@@ -634,20 +764,19 @@ def extract_tactical_facts(
     hanging_after = get_hanging_pieces(board_after, color=player_color)
     for hp in hanging_after:
         if hp.square == move.to_square:
-            facts.append(
-                f"Hangs {hp.piece_name} on {hp.square_name}: {hp.reason}"
-            )
-        elif hp.square != move.to_square:
-            facts.append(
-                f"Exposes hanging {hp.piece_name} on {hp.square_name}: {hp.reason}"
-            )
+            # Equal or winning trades/recaptures do not "hang" the capturing piece.
+            if is_equal_or_winning_capture:
+                continue
+            facts.append(_format_hanging_fact("Hangs", hp))
+        else:
+            facts.append(_format_hanging_fact("Exposes hanging", hp))
 
-    # 5. Allowed mates (in board_after, it is enemy turn; score_mate_after is from mover POV)
-    opponent_score_mate = -score_mate_after if score_mate_after is not None else None
+    # 5. Allowed mates (board_after is enemy's turn; score_mate_after is mover POV)
     allowed_mates = detect_allowed_mate(
         board_after,
-        score_mate=opponent_score_mate,
+        score_mate=score_mate_after,
         pv=pv,
+        perspective=player_color,
     )
     facts.extend(allowed_mates)
 

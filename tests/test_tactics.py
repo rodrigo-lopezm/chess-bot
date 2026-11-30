@@ -206,7 +206,161 @@ def test_extract_tactical_facts_score_mate_pov() -> None:
     move = chess.Move.from_uci("e2e4")
 
     losing_facts = extract_tactical_facts(board, move, score_mate_after=-3)
-    assert any("Allowed forced mate in 3" in f for f in losing_facts)
+    assert any("Allowed forced mate in 3" in f and "Black" in f for f in losing_facts)
 
     winning_facts = extract_tactical_facts(board, move, score_mate_after=3)
     assert not any("Allowed forced mate" in f for f in winning_facts)
+
+
+REFERENCE_PGN = """[Event "Live Chess"]
+[Site "Chess.com"]
+[Date "2026.11.28"]
+[White "A_french_man"]
+[Black "Itz_Dko"]
+[Result "0-1"]
+[TimeControl "600"]
+
+1. e4 e5 2. Nf3 Nf6 3. d4 exd4 4. Nxd4 Nxe4 5. Bb5 c6 6. Bc4 b5 7. Qd3 Nc5
+8. Qe2+ Be7 9. Nf5 bxc4 10. Qxe7+ Qxe7+ 11. Nxe7 Kxe7 12. O-O d5 13. Re1+ Kf8
+14. b4 Ne4 15. f3 Ng5 16. Re5 Ne6 17. Nc3 d4 18. Ne4 f6 19. Ra5 f5 20. Nd6 Bd7
+21. Nxc4 g5 22. Bb2 Nf4 23. Bxd4 Ne2+ 24. Kf2 Nxd4 25. c3 Nc2 26. Rc1 Nxb4
+27. cxb4 c5 28. Rxc5 Nc6 29. b5 Nd4 30. Rd1 Nxb5 31. Rxd7 Ke8 32. Rg7 Kf8
+33. Rcc7 Nxc7 34. Rxg5 Ne6 35. Rxf5+ Ke7 36. g4 Nd4 37. Re5+ Ne6 38. a4 Rac8
+39. Nb6 axb6 40. f4 Rc5 41. g5 Rxe5 42. fxe5 Nxg5 43. h4 Ne4+ 44. Kf3 Nc5
+45. Kf4 Nxa4 46. Kf5 Rf8+ 47. Ke4 Nc5+ 48. Kd5 Rf4 49. e6 Rxh4 50. Kc6 Nxe6
+51. Kxb6 h5 52. Kc6 Rd4 53. Kb5 h4 54. Kc6 h3 55. Kb7 h2 56. Kb6 h1=Q
+57. Kb5 Qc1 58. Kb6 Rb4+ 59. Ka5 Qb1 60. Ka6 Ra4# 0-1"""
+
+
+def test_reference_pgn_exchange_deduplication_and_clean_phrasing() -> None:
+    """Multi-move exchanges suppress duplicate capture noise and avoid undefended tautologies."""
+    import io
+    import chess.pgn
+
+    game = chess.pgn.read_game(io.StringIO(REFERENCE_PGN))
+    assert game is not None
+
+    board = game.board()
+    facts_by_ply: dict[int, list[str]] = {}
+    for ply, node in enumerate(game.mainline(), start=1):
+        facts_by_ply[ply] = extract_tactical_facts(board, node.move)
+        board.push(node.move)
+
+    # 1. Multi-move exchange 10. Qxe7+ Qxe7+ 11. Nxe7 Kxe7 (plies 19-22)
+    assert any("2 attackers vs 1 defender" in f for f in facts_by_ply[19])
+    assert not any("1 defenders" in f for f in facts_by_ply[19])
+    for recapture_ply in (20, 21, 22):
+        assert not any("Captured hanging" in f for f in facts_by_ply[recapture_ply])
+    assert not any("Hangs queen on e7" in f for f in facts_by_ply[20])
+    assert not any("Hangs knight on e7" in f for f in facts_by_ply[21])
+
+    # 2. Equal trades (3... exd4 4. Nxd4 and 41... Rxe5 42. fxe5) emit no false trade noise
+    assert not any("Hangs pawn on d4" in f for f in facts_by_ply[6])
+    assert not any("Captured hanging pawn on d4" in f for f in facts_by_ply[7])
+    assert not any("Hangs rook on e5" in f for f in facts_by_ply[82])
+    assert not any("Captured hanging rook on e5" in f for f in facts_by_ply[83])
+
+    # 3. Genuine non-exchange captures of hanging pieces are still reported cleanly
+    assert any("Captured hanging bishop on c4" in f for f in facts_by_ply[18])
+    assert not any("Hangs pawn on c4" in f for f in facts_by_ply[18])
+    assert any("Captured hanging rook on c7" in f for f in facts_by_ply[66])
+    assert not any("Hangs knight on c7" in f for f in facts_by_ply[66])
+
+    # 4. Losing capture (26... Nxb4) still flags the hung knight, without ': undefended'
+    assert "Hangs knight on b4" in facts_by_ply[52]
+    assert not any("Captured hanging knight on b4" in f for f in facts_by_ply[53])
+
+    # 5. No 'hanging ... undefended' or ': undefended' tautologies anywhere in the game
+    for ply, facts in facts_by_ply.items():
+        for fact in facts:
+            assert "undefended" not in fact.lower(), f"Tautology at ply {ply}: {fact}"
+
+
+def test_reference_pgn_endgame_mate_attribution() -> None:
+    """Mate-in-1 threats and misses in plies 116-120 are attributed to Black, never White."""
+    import io
+    import chess.pgn
+
+    game = chess.pgn.read_game(io.StringIO(REFERENCE_PGN))
+    assert game is not None
+
+    board = game.board()
+    moves = list(game.mainline_moves())
+    for move in moves[:115]:
+        board.push(move)
+
+    # Ply 116: 58... Rb4+ (Black forces mate in 1; must NOT report Allowed mate for Black)
+    facts_116 = extract_tactical_facts(
+        board,
+        moves[115],
+        score_mate_after=1,
+        pv=["Ka5", "Qa3#"],
+    )
+    assert not any("Allowed" in f for f in facts_116)
+    board.push(moves[115])
+
+    # Ply 117: 59. Ka5 (White allows Black to play Qa3#)
+    facts_117 = extract_tactical_facts(board, moves[116], score_mate_after=-1, pv=["Qa3#"])
+    assert any("Allowed mate in 1: Black can deliver checkmate with Qa3#" == f for f in facts_117)
+    board.push(moves[116])
+
+    # Ply 118: 59... Qb1 (Black misses Qa3#, even if best_move matches played move)
+    facts_118 = extract_tactical_facts(
+        board,
+        moves[117],
+        best_move=moves[117],
+        score_mate_before=1,
+        score_mate_after=1,
+        pv=["Ka6", "Ra4#"],
+    )
+    assert any("Missed checkmate: Black could have played Qa3# instead of Qb1" == f for f in facts_118)
+    assert not any("Allowed" in f for f in facts_118)
+    board.push(moves[117])
+
+    # Ply 119: 60. Ka6 (White faces Black's mate in 1 with Ra4#)
+    facts_119 = extract_tactical_facts(board, moves[118], score_mate_after=-1, pv=["Ra4#"])
+    assert any("Allowed mate in 1: Black can deliver checkmate with Ra4#" == f for f in facts_119)
+    board.push(moves[118])
+
+    # Ply 120: 60... Ra4# (Black delivers checkmate; alternate mate best_move must not trigger missed punish)
+    alt_mate = chess.Move.from_uci("b1a1")
+    facts_120 = extract_tactical_facts(
+        board,
+        moves[119],
+        best_move=alt_mate,
+        score_mate_before=1,
+        score_mate_after=0,
+        pv=[],
+    )
+    assert facts_120 == []
+
+
+def test_mate_in_1_and_allowed_mate_side_pov_guards() -> None:
+    """Verify explicit side attribution and POV guards for White and Black mate positions."""
+    # White to move has Qxf7# (Scholar's mate)
+    white_mate_board = chess.Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 4 4")
+    allowed_white = detect_allowed_mate(white_mate_board)
+    assert allowed_white == ["Allowed mate in 1: White can deliver checkmate with Qxf7#"]
+
+    missed_white = detect_missed_blunder(
+        white_mate_board,
+        move=chess.Move.from_uci("a2a3"),
+        best_move=chess.Move.from_uci("f3f7"),
+    )
+    assert missed_white == ["Missed checkmate: White could have played Qxf7# instead of a3"]
+
+    # score_mate=1 on a board with no legal mate-in-1 must NOT fabricate a mate-in-1
+    start_board = chess.Board()
+    assert detect_allowed_mate(start_board, score_mate=1) == []
+
+    # Explicit perspective converts opponent-POV mate scores accurately
+    assert detect_allowed_mate(start_board, score_mate=-2, perspective=chess.BLACK) == [
+        "Allowed forced mate in 2: White can force checkmate"
+    ]
+    assert detect_allowed_mate(start_board, score_mate=2, perspective=chess.BLACK) == []
+
+    # Already checkmated board returns no allowed-mate facts
+    checkmated = chess.Board("8/4k3/K3n3/8/r7/8/8/1q6 w - - 8 61")
+    assert checkmated.is_checkmate()
+    assert detect_allowed_mate(checkmated, score_mate=1) == []
+
