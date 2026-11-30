@@ -1332,5 +1332,49 @@ def test_cli_explore_game_id_deviation_and_error_cases(
     assert "429" in capsys.readouterr().err
 
 
+def test_cli_serve_defaults_and_custom_args(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 'serve' invokes create_app(db_path) and uvicorn.run with expected defaults and overrides."""
+    import uvicorn
+    import chess_bot.web as web_mod
+
+    captured: list[dict[str, object]] = []
+    sentinel_app = object()
+
+    def fake_create_app(db_path: str | Path = "data/chess_bot.db") -> object:
+        captured.append({"db_path": str(db_path)})
+        return sentinel_app
+
+    def fake_uvicorn_run(app: object, *, host: str, port: int) -> None:
+        captured[-1]["app"] = app
+        captured[-1]["host"] = host
+        captured[-1]["port"] = port
+
+    monkeypatch.delenv("CHESS_BOT_DB_PATH", raising=False)
+    monkeypatch.setattr(web_mod, "create_app", fake_create_app)
+    monkeypatch.setattr(uvicorn, "run", fake_uvicorn_run)
+
+    ret_default = main(["serve"])
+    assert ret_default == 0
+    assert captured[0] == {
+        "db_path": "data/chess_bot.db",
+        "app": sentinel_app,
+        "host": "127.0.0.1",
+        "port": 8000,
+    }
+
+    custom_db = tmp_path / "custom.db"
+    ret_custom = main(["serve", "--host", "0.0.0.0", "--port", "9090", "--db", str(custom_db)])
+    assert ret_custom == 0
+    assert captured[1] == {
+        "db_path": str(custom_db),
+        "app": sentinel_app,
+        "host": "0.0.0.0",
+        "port": 9090,
+    }
+
+
 
 

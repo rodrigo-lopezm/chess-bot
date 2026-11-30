@@ -1250,6 +1250,21 @@ def handle_explore(args: argparse.Namespace) -> int:
 
 
 # ============================================================================
+# Subcommand: serve
+# ============================================================================
+
+def handle_serve(args: argparse.Namespace) -> int:
+    """Launch the local FastAPI Web UI via uvicorn."""
+    import uvicorn
+    from chess_bot.web import create_app
+
+    db_path = args.db or os.environ.get("CHESS_BOT_DB_PATH", str(DEFAULT_DB_PATH))
+    app = create_app(db_path=db_path)
+    uvicorn.run(app, host=args.host, port=args.port)
+    return 0
+
+
+# ============================================================================
 # Argument Parser and Main
 # ============================================================================
 
@@ -1430,6 +1445,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_explore.add_argument("--json", action="store_true", help="Output result as JSON")
 
+    # Subcommand: serve
+    p_serve = subparsers.add_parser(
+        "serve",
+        help="Launch the local FastAPI Web UI for analysis, SM-2 training, and user profile",
+    )
+    p_serve.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Bind host address (default: 127.0.0.1)",
+    )
+    p_serve.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Bind TCP port (default: 8000)",
+    )
+    p_serve.add_argument(
+        "--db",
+        type=str,
+        default=None,
+        help=f"Path to SQLite database file (default: {DEFAULT_DB_PATH})",
+    )
+
     return parser
 
 
@@ -1456,6 +1495,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return handle_train(args)
     elif args.command == "explore":
         return handle_explore(args)
+    elif args.command == "serve":
+        return handle_serve(args)
     else:
         parser.print_help()
         return 1
