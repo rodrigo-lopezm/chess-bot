@@ -19,6 +19,7 @@ from typing import Optional, Sequence
 import chess
 import chess.pgn
 import chess.engine
+from dotenv import load_dotenv
 import httpx
 
 from chess_bot.database import Database, DEFAULT_DB_PATH
@@ -51,10 +52,20 @@ from chess_bot.tactics import (
 from chess_bot.trainer import SpacedRepetitionTrainer, check_solution
 
 
+def _resolve_db_path(db_path: Optional[str] = None) -> str:
+    """Resolve SQLite path from explicit arg, env vars, or default."""
+    if db_path:
+        return db_path
+    return (
+        os.environ.get("CHESS_BOT_DB_PATH")
+        or os.environ.get("CHESS_BOT_DB")
+        or str(DEFAULT_DB_PATH)
+    )
+
+
 def _get_db(db_path: Optional[str] = None) -> Database:
     """Instantiate Database using provided path, env var, or default path."""
-    resolved_path = db_path or os.environ.get("CHESS_BOT_DB_PATH", str(DEFAULT_DB_PATH))
-    return Database(resolved_path)
+    return Database(_resolve_db_path(db_path))
 
 
 # ============================================================================
@@ -1281,7 +1292,7 @@ def handle_serve(args: argparse.Namespace) -> int:
     import uvicorn
     from chess_bot.web import create_app
 
-    db_path = args.db or os.environ.get("CHESS_BOT_DB_PATH", str(DEFAULT_DB_PATH))
+    db_path = _resolve_db_path(args.db)
     app = create_app(db_path=db_path)
     uvicorn.run(app, host=args.host, port=args.port)
     return 0
@@ -1497,6 +1508,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """CLI main entrypoint."""
+    load_dotenv(override=False)
     parser = build_parser()
     args = parser.parse_args(argv)
 
