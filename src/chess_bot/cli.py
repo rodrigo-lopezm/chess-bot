@@ -40,7 +40,7 @@ from chess_bot.metrics import (
     shannon_positional_entropy,
 )
 from chess_bot.models import AnalyzedGame, EvaluatedMove, MoveClassification
-from chess_bot.openings import OpeningBook, detect_opening
+from chess_bot.openings import OpeningBook, OpeningMatch, detect_opening, is_ply_in_book
 from chess_bot.profile import GamePhase, build_user_profile, compute_move_eval_loss
 from chess_bot.tactics import (
     extract_tactical_facts,
@@ -710,7 +710,11 @@ def handle_analyze(args: argparse.Namespace) -> int:
 
                 parsed_game = item["parsed_game"]
                 assert isinstance(parsed_game, chess.pgn.Game)
-                evaluated_moves, _ = _evaluate_game_moves(parsed_game, evaluator)
+                evaluated_moves, _ = _evaluate_game_moves(
+                    parsed_game,
+                    evaluator,
+                    opening_match=opening_match if isinstance(opening_match, OpeningMatch) else None,
+                )
                 analyzed_game = AnalyzedGame(
                     game_id=str(item["game_id"]),
                     white=str(item["white"]),
@@ -780,14 +784,20 @@ def handle_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+BOOK_BLUNDER_LOSS_THRESHOLD: float = 0.20
+
+
 def _evaluate_game_moves(
     parsed_game: chess.pgn.Game,
     evaluator: StockfishEvaluator | None,
+    opening_match: Optional[OpeningMatch] = None,
 ) -> tuple[list[EvaluatedMove], list[tuple[int, str, list[str]]]]:
     """Build per-move engine, tactical, and Phase 3 metric results for a parsed PGN."""
+    resolved_opening = opening_match if opening_match is not None else detect_opening(parsed_game)
     board = parsed_game.board()
     evaluated_moves: list[EvaluatedMove] = []
     tactical_summary: list[tuple[int, str, list[str]]] = []
+    prev_evaluated: Optional[EvaluatedMove] = None
 
     parsed_tc: TimeControl | None = None
     raw_tc = parsed_game.headers.get("TimeControl")
@@ -865,30 +875,39 @@ def _evaluate_game_moves(
 
         board.push(move)
 
-        evaluated_moves.append(
-            EvaluatedMove(
-                ply=ply,
-                move_san=san,
-                move_uci=move.uci(),
-                fen_before=fen_before,
-                fen_after=board.fen(),
-                score_cp=engine_result.score_cp if engine_result else None,
-                score_mate=engine_result.score_mate if engine_result else None,
-                wdl_win=engine_result.wdl_win if engine_result else None,
-                wdl_draw=engine_result.wdl_draw if engine_result else None,
-                wdl_loss=engine_result.wdl_loss if engine_result else None,
-                eval_expectation=engine_result.eval_expectation if engine_result else None,
-                best_move_san=engine_result.best_move_san if engine_result else None,
-                best_move_uci=engine_result.best_move_uci if engine_result else None,
-                classification=engine_result.classification if engine_result else None,
-                clock_seconds=clock_sec,
-                tactical_facts=facts,
-                pv=engine_result.pv if engine_result else [],
-                time_pressure=time_pressure,
-                positional_entropy=positional_entropy,
-                time_anomaly=time_anomaly,
-            )
+        evaluated_move = EvaluatedMove(
+            ply=ply,
+            move_san=san,
+            move_uci=move.uci(),
+            fen_before=fen_before,
+            fen_after=board.fen(),
+            score_cp=engine_result.score_cp if engine_result else None,
+            score_mate=engine_result.score_mate if engine_result else None,
+            wdl_win=engine_result.wdl_win if engine_result else None,
+            wdl_draw=engine_result.wdl_draw if engine_result else None,
+            wdl_loss=engine_result.wdl_loss if engine_result else None,
+            eval_expectation=engine_result.eval_expectation if engine_result else None,
+            best_move_san=engine_result.best_move_san if engine_result else None,
+            best_move_uci=engine_result.best_move_uci if engine_result else None,
+            classification=engine_result.classification if engine_result else None,
+            clock_seconds=clock_sec,
+            tactical_facts=facts,
+            pv=engine_result.pv if engine_result else [],
+            time_pressure=time_pressure,
+            positional_entropy=positional_entropy,
+            time_anomaly=time_anomaly,
         )
+
+        win_prob_loss = compute_move_eval_loss(evaluated_move, prev_evaluated)
+        is_severe_blunder = (
+            win_prob_loss is not None
+            and win_prob_loss >= BOOK_BLUNDER_LOSS_THRESHOLD - 1e-9
+        )
+        if is_ply_in_book(ply, resolved_opening) and not is_severe_blunder:
+            evaluated_move.classification = MoveClassification.BOOK
+
+        prev_evaluated = evaluated_move
+        evaluated_moves.append(evaluated_move)
         if facts:
             tactical_summary.append((ply, san, facts))
     return evaluated_moves, tactical_summary

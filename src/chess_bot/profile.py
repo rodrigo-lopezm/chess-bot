@@ -45,6 +45,7 @@ _NON_PAWN_VALUES: dict[chess.PieceType, int] = {
 }
 
 _FALLBACK_CLASSIFICATION_LOSS: dict[MoveClassification, float] = {
+    MoveClassification.BOOK: 0.0,
     MoveClassification.BEST: 0.0,
     MoveClassification.GREAT: 0.02,
     MoveClassification.EXCELLENT: 0.04,
@@ -325,7 +326,7 @@ def compute_move_eval_loss(
             expected_before = 1.0 - prev_move.eval_expectation
             return max(0.0, min(1.0, expected_before - move.eval_expectation))
         if move.ply == 1:
-            if move.classification is MoveClassification.BEST:
+            if move.classification in (MoveClassification.BEST, MoveClassification.BOOK):
                 return 0.0
             return max(0.0, min(1.0, 0.52 - move.eval_expectation))
 

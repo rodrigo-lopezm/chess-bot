@@ -301,7 +301,9 @@ def test_analyze_with_engine(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Cap
     assert ret == 0
     result = json.loads(captured.out)
     assert result["analyzed"] is True
-    assert result["moves"][0]["classification"] == "Best"
+    assert result["opening_match"]["eco"] == "B00"
+    assert result["opening_match"]["out_of_book_ply"] is None
+    assert result["moves"][0]["classification"] == "Book"
     assert result["moves"][0]["score_cp"] == 24
 
 
@@ -1019,8 +1021,8 @@ def test_analyze_reference_pgn_default_filtering_vs_verbose(
         assert ret_verbose == 0
         assert "verbose/all-plies" in out_verbose
         assert "\n  Ply " not in out_verbose
-        assert "  [YOU · W] 2. Nf3" in out_verbose
-        assert "  [OPP · B] 2... Nf6" in out_verbose
+        assert "  [YOU · W] 2. Nf3" not in out_verbose
+        assert "  [OPP · B] 2... Nf6 [Book]" in out_verbose
         assert "  [OPP · B] 7... Nc5" in out_verbose
         assert "Missed free piece: opponent left hanging bishop on c4 (bxc4), played Nc5" in out_verbose
         assert "bishop on c4 (Qh4)" not in out_verbose
@@ -1376,5 +1378,110 @@ def test_cli_serve_defaults_and_custom_args(
     }
 
 
+def test_analyze_book_classification_and_blunder_override(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify in-book moves become Book, out-of-book moves keep engine labels, and severe in-book blunders stay Blunder."""
+    import chess
 
+    # Case 1: Petrov's Defense leaves book at ply 5 (3. d4). Plies 1-4 are Book; ply 5 keeps engine classification.
+    class OpeningBoundaryEvaluator:
+        def __init__(self, engine_path: str, depth: int) -> None:
+            self.ply = 0
 
+        def __enter__(self) -> OpeningBoundaryEvaluator:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def evaluate_move(self, board: chess.Board, move: chess.Move) -> MoveEvaluation:
+            self.ply += 1
+            cls = MoveClassification.GREAT if self.ply == 5 else MoveClassification.EXCELLENT
+            exp = 0.54 if self.ply % 2 == 1 else 0.46
+            return MoveEvaluation(
+                score_cp=15,
+                score_mate=None,
+                wdl_win=exp,
+                wdl_draw=0.0,
+                wdl_loss=1.0 - exp,
+                eval_expectation=exp,
+                best_move_san=board.san(move),
+                best_move_uci=move.uci(),
+                classification=cls,
+                pv=[board.san(move)],
+            )
+
+    monkeypatch.setattr("chess_bot.cli.StockfishEvaluator", OpeningBoundaryEvaluator)
+    ret_petrov = main(["analyze", "--pgn", "1. e4 e5 2. Nf3 Nf6 3. d4", "--engine", "mock-sf", "--json"])
+    assert ret_petrov == 0
+    petrov_data = json.loads(capsys.readouterr().out)
+    assert petrov_data["opening_match"]["out_of_book_ply"] == 5
+    assert [m["classification"] for m in petrov_data["moves"]] == [
+        "Book",
+        "Book",
+        "Book",
+        "Book",
+        "Great Move",
+    ]
+
+    # Case 2: All-in-book game (out_of_book_ply is None with matched opening) classifies every ply as Book.
+    ret_all_book = main(["analyze", "--pgn", "1. e4 e5 2. Nf3 Nc6", "--engine", "mock-sf", "--json"])
+    assert ret_all_book == 0
+    all_book_data = json.loads(capsys.readouterr().out)
+    assert all_book_data["opening_match"]["eco"] is not None
+    assert all_book_data["opening_match"]["out_of_book_ply"] is None
+    assert [m["classification"] for m in all_book_data["moves"]] == [
+        "Book",
+        "Book",
+        "Book",
+        "Book",
+    ]
+
+    # Case 3: Severe blunder (win_prob_loss >= 0.20) inside book preserves Blunder instead of Book.
+    class SevereInBookBlunderEvaluator:
+        def __init__(self, engine_path: str, depth: int) -> None:
+            self.ply = 0
+
+        def __enter__(self) -> SevereInBookBlunderEvaluator:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def evaluate_move(self, board: chess.Board, move: chess.Move) -> MoveEvaluation:
+            self.ply += 1
+            if self.ply == 1:
+                return MoveEvaluation(
+                    score_cp=25,
+                    score_mate=None,
+                    wdl_win=0.55,
+                    wdl_draw=0.0,
+                    wdl_loss=0.45,
+                    eval_expectation=0.55,
+                    best_move_san="e4",
+                    best_move_uci="e2e4",
+                    classification=MoveClassification.BEST,
+                    pv=["e4"],
+                )
+            # Black ply 2 has eval_expectation=0.20 when prev White exp=0.55 -> win_prob_loss = (1 - 0.55) - 0.20 = 0.25 >= 0.20
+            return MoveEvaluation(
+                score_cp=-220,
+                score_mate=None,
+                wdl_win=0.20,
+                wdl_draw=0.0,
+                wdl_loss=0.80,
+                eval_expectation=0.20,
+                best_move_san="e5",
+                best_move_uci="e7e5",
+                classification=MoveClassification.BLUNDER,
+                pv=["e5"],
+            )
+
+    monkeypatch.setattr("chess_bot.cli.StockfishEvaluator", SevereInBookBlunderEvaluator)
+    ret_blunder = main(["analyze", "--pgn", "1. e4 e5", "--engine", "mock-sf", "--json"])
+    assert ret_blunder == 0
+    blunder_data = json.loads(capsys.readouterr().out)
+    assert blunder_data["opening_match"]["out_of_book_ply"] is None
+    assert [m["classification"] for m in blunder_data["moves"]] == ["Book", "Blunder"]

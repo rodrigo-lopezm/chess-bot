@@ -8,8 +8,9 @@ from typing import Any, Dict, List, Optional
 
 
 class MoveClassification(str, Enum):
-    """WDL-based move classification."""
+    """WDL-based and opening-book move classification."""
 
+    BOOK = "Book"
     BEST = "Best"
     GREAT = "Great Move"
     EXCELLENT = "Excellent"

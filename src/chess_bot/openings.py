@@ -559,3 +559,20 @@ def detect_opening(
         game_or_moves.opening_name = match.name  # type: ignore[attr-defined]
 
     return match
+
+
+def is_ply_in_book(ply: int, opening_match: Optional[OpeningMatch]) -> bool:
+    """Return True if ``ply`` falls inside matched opening book theory.
+
+    A ply is considered in-book when ``ply < opening_match.out_of_book_ply``, or
+    when ``out_of_book_ply`` is ``None`` and an opening was matched.
+    """
+    if opening_match is None or ply < 1:
+        return False
+    if opening_match.out_of_book_ply is not None:
+        return ply < opening_match.out_of_book_ply
+    return (
+        opening_match.eco is not None
+        or opening_match.name is not None
+        or opening_match.last_book_ply > 0
+    )
