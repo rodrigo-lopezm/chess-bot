@@ -17,6 +17,7 @@ from typing import Sequence
 
 DEFAULT_INCREMENT_ALPHA: float = 10.0
 DEFAULT_SOFTMAX_TEMPERATURE: float = 0.05
+DEFAULT_ACCURACY_DECAY_K: float = 3.2
 MAX_MULTIPV_ENTROPY: float = math.log(5)
 IMPULSIVE_MIN_ENTROPY: float = 0.35
 SEVERE_TIME_PRESSURE_THRESHOLD: float = 0.10
@@ -335,3 +336,35 @@ def compute_move_metrics(
         time_anomaly=anomaly,
         time_class=resolved_class,
     )
+
+
+def compute_accuracy_percent(
+    win_prob_losses: Sequence[float],
+    *,
+    k: float = DEFAULT_ACCURACY_DECAY_K,
+) -> float | None:
+    """Compute deterministic per-player game accuracy in ``[0.0, 100.0]``.
+
+    Uses an exponential decay over mean WDL win-probability loss:
+    ``accuracy = 100 * exp(-k * mean_loss)`` where ``k = 3.2`` maps
+    ``0.0`` avg loss to ``100.0%`` and ``0.10`` avg loss to ``~72.6%``.
+
+    Returns ``None`` when ``win_prob_losses`` is empty.
+    """
+    _require_finite(k, "k")
+    if k <= 0:
+        raise ValueError("k must be positive")
+    if not win_prob_losses:
+        return None
+
+    validated: list[float] = []
+    for loss in win_prob_losses:
+        _require_finite(loss, "win_prob_loss")
+        if loss < 0.0:
+            raise ValueError(f"win_prob_loss must be non-negative, got {loss}")
+        validated.append(min(1.0, float(loss)))
+
+    mean_loss = sum(validated) / len(validated)
+    raw = 100.0 * math.exp(-k * mean_loss)
+    return round(max(0.0, min(100.0, raw)), 1)
+

@@ -6,12 +6,14 @@ import math
 import pytest
 
 from chess_bot.metrics import (
+    DEFAULT_ACCURACY_DECAY_K,
     DEFAULT_INCREMENT_ALPHA,
     MAX_MULTIPV_ENTROPY,
     TimeAnomaly,
     TimeClass,
     classify_time_anomaly,
     classify_time_control,
+    compute_accuracy_percent,
     compute_move_metrics,
     compute_move_time,
     parse_time_control,
@@ -238,3 +240,32 @@ def test_time_anomaly_validation_and_bundled_metrics() -> None:
     assert metrics.positional_entropy == pytest.approx(math.log(5))
     assert metrics.normalized_entropy == pytest.approx(1.0)
     assert metrics.time_anomaly is TimeAnomaly.IMPULSIVE
+
+
+# ============================================================================
+# Game Accuracy Percentage
+# ============================================================================
+
+def test_compute_accuracy_percent_calibration_and_validation() -> None:
+    """Verify 100 * exp(-k * mean_loss) calibration, bounds, monotonicity, and validation."""
+    assert compute_accuracy_percent([]) is None
+    assert compute_accuracy_percent([0.0, 0.0, 0.0]) == pytest.approx(100.0)
+
+    avg_010 = compute_accuracy_percent([0.10, 0.10, 0.10])
+    assert avg_010 is not None
+    assert 70.0 <= avg_010 <= 75.0
+    assert avg_010 == pytest.approx(round(100.0 * math.exp(-DEFAULT_ACCURACY_DECAY_K * 0.10), 1))
+
+    high_acc = compute_accuracy_percent([0.01, 0.02])
+    mid_acc = compute_accuracy_percent([0.08, 0.12])
+    low_acc = compute_accuracy_percent([0.30, 0.40])
+    assert high_acc is not None and mid_acc is not None and low_acc is not None
+    assert 0.0 <= low_acc < mid_acc < high_acc <= 100.0
+
+    with pytest.raises(ValueError, match="k must be positive"):
+        compute_accuracy_percent([0.05], k=0.0)
+    with pytest.raises(ValueError, match="non-negative"):
+        compute_accuracy_percent([-0.01])
+    with pytest.raises(ValueError, match="finite"):
+        compute_accuracy_percent([float("nan")])
+
