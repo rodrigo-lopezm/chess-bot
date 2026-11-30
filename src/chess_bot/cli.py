@@ -32,9 +32,9 @@ from chess_bot.metrics import (
     parse_time_control,
     shannon_positional_entropy,
 )
-from chess_bot.models import AnalyzedGame, EvaluatedMove
+from chess_bot.models import AnalyzedGame, EvaluatedMove, MoveClassification
 from chess_bot.openings import OpeningBook, detect_opening
-from chess_bot.profile import GamePhase, build_user_profile
+from chess_bot.profile import GamePhase, build_user_profile, compute_move_eval_loss
 from chess_bot.tactics import (
     extract_tactical_facts,
     get_hanging_pieces,
@@ -373,6 +373,112 @@ def _find_analyzed_game(
     return None
 
 
+HIGHLIGHT_CLASSIFICATIONS: frozenset[MoveClassification] = frozenset(
+    {
+        MoveClassification.INACCURACY,
+        MoveClassification.MISTAKE,
+        MoveClassification.BLUNDER,
+        MoveClassification.GREAT,
+    }
+)
+ERROR_CLASSIFICATIONS: frozenset[MoveClassification] = frozenset(
+    {
+        MoveClassification.INACCURACY,
+        MoveClassification.MISTAKE,
+        MoveClassification.BLUNDER,
+    }
+)
+MIN_HIGHLIGHT_WIN_PROB_LOSS: float = 0.04
+
+
+def _resolve_user_color(game: AnalyzedGame, target_user: Optional[str]) -> Optional[chess.Color]:
+    """Return ``chess.WHITE`` or ``chess.BLACK`` if ``target_user`` played in ``game``."""
+    if not target_user:
+        return None
+    normalized = target_user.strip().lower()
+    if not normalized:
+        return None
+    if game.white.strip().lower() == normalized:
+        return chess.WHITE
+    if game.black.strip().lower() == normalized:
+        return chess.BLACK
+    return None
+
+
+def _move_color(move: EvaluatedMove) -> chess.Color:
+    """Infer the moving side's color from ``move.fen_before`` (falling back to ply parity)."""
+    try:
+        return chess.Board(move.fen_before).turn
+    except ValueError:
+        return chess.WHITE if move.ply % 2 == 1 else chess.BLACK
+
+
+def _is_before_out_of_book(ply: int, opening_match: object) -> bool:
+    """Return True if ``ply`` falls before the game left opening theory."""
+    out_of_book_ply = getattr(opening_match, "out_of_book_ply", None)
+    if isinstance(out_of_book_ply, int):
+        return ply < out_of_book_ply
+    last_book_ply = getattr(opening_match, "last_book_ply", 0)
+    if isinstance(last_book_ply, int) and last_book_ply > 0:
+        return ply <= last_book_ply
+    return False
+
+
+def _select_tactical_highlights(
+    game: AnalyzedGame,
+    opening_match: object,
+    *,
+    user_color: Optional[chess.Color] = None,
+    verbose: bool = False,
+) -> list[tuple[EvaluatedMove, Optional[float]]]:
+    """Select tactical and critical move highlights for CLI reporting.
+
+    In default mode (``verbose=False``):
+    - Filters to ``user_color`` moves when the target user's side is known.
+    - Requires meaningful impact (``Inaccuracy``, ``Mistake``, ``Blunder``,
+      ``Great Move``, or ``win_prob_loss >= 0.04``) when engine evaluation is present.
+    - Suppresses low-impact opening moves before ``out_of_book_ply``.
+
+    In verbose mode (``verbose=True``), includes all moves with tactical facts or
+    meaningful engine impact across both sides and all plies.
+    """
+    moves = sorted(game.moves, key=lambda m: m.ply)
+    highlights: list[tuple[EvaluatedMove, Optional[float]]] = []
+    prev_move: Optional[EvaluatedMove] = None
+
+    for move in moves:
+        win_prob_loss = compute_move_eval_loss(move, prev_move)
+        prev_move = move
+
+        has_eval = move.classification is not None or win_prob_loss is not None
+        is_high_loss = (
+            win_prob_loss is not None
+            and win_prob_loss >= MIN_HIGHLIGHT_WIN_PROB_LOSS - 1e-9
+        )
+        is_error_class = move.classification in ERROR_CLASSIFICATIONS
+        is_meaningful_class = move.classification in HIGHLIGHT_CLASSIFICATIONS
+
+        if verbose:
+            if move.tactical_facts or is_meaningful_class or is_high_loss:
+                highlights.append((move, win_prob_loss))
+            continue
+
+        if user_color is not None and _move_color(move) != user_color:
+            continue
+
+        if _is_before_out_of_book(move.ply, opening_match):
+            if not (is_error_class or is_high_loss):
+                continue
+
+        if has_eval:
+            if is_meaningful_class or is_high_loss:
+                highlights.append((move, win_prob_loss))
+        elif move.tactical_facts:
+            highlights.append((move, win_prob_loss))
+
+    return highlights
+
+
 def _print_analyzed_game(
     game: AnalyzedGame,
     opening_match: object,
@@ -380,13 +486,16 @@ def _print_analyzed_game(
     skipped: bool,
     save_msg: str,
     engine_ran: bool,
+    user_color: Optional[chess.Color] = None,
+    verbose: bool = False,
 ) -> None:
     """Print a human-readable post-game analysis report for a single game."""
-    tactical_summary = [
-        (m.ply, m.move_san, m.tactical_facts)
-        for m in game.moves
-        if m.tactical_facts
-    ]
+    highlights = _select_tactical_highlights(
+        game,
+        opening_match,
+        user_color=user_color,
+        verbose=verbose,
+    )
 
     if skipped:
         print(
@@ -415,12 +524,37 @@ def _print_analyzed_game(
         if not engine_ran:
             print("Engine Evaluation: Not run (pass --engine or set STOCKFISH_PATH to enable Stockfish)")
 
-    print(f"\nTactical Highlights ({len(tactical_summary)} moves with tactical facts):")
-    if tactical_summary:
-        for ply, san, facts in tactical_summary:
-            print(f"  Ply {ply:2d} ({san}):")
-            for f in facts:
-                print(f"    * {f}")
+    if verbose:
+        print(f"\nTactical Highlights ({len(highlights)} move(s), verbose):")
+    elif user_color is not None:
+        side_label = "White" if user_color == chess.WHITE else "Black"
+        player_label = game.white if user_color == chess.WHITE else game.black
+        print(
+            f"\nTactical Highlights ({len(highlights)} move(s) for {player_label} "
+            f"[{side_label}]; pass --verbose for all):"
+        )
+    else:
+        print(f"\nTactical Highlights ({len(highlights)} critical move(s); pass --verbose for all):")
+
+    if highlights:
+        for move, win_prob_loss in highlights:
+            cls_part = f" [{move.classification.value}]" if move.classification else ""
+            loss_part = (
+                f" (win_prob_loss={win_prob_loss:.2f})"
+                if win_prob_loss is not None and win_prob_loss >= 0.005
+                else ""
+            )
+            best_part = (
+                f" | Best: {move.best_move_san}"
+                if move.best_move_san and move.best_move_san != move.move_san
+                else ""
+            )
+            if move.tactical_facts:
+                print(f"  Ply {move.ply:2d} ({move.move_san}){cls_part}{loss_part}{best_part}:")
+                for fact in move.tactical_facts:
+                    print(f"    * {fact}")
+            else:
+                print(f"  Ply {move.ply:2d} ({move.move_san}){cls_part}{loss_part}{best_part}")
     else:
         print("  None detected.")
 
@@ -569,15 +703,26 @@ def handle_analyze(args: argparse.Namespace) -> int:
         print(json.dumps(payloads if multi_game else payloads[0], indent=2))
         return 0
 
+    target_user = (
+        getattr(args, "player", None)
+        or args.username
+        or os.environ.get("CHESSCOM_USER")
+        or ""
+    ).strip() or None
+    verbose = bool(getattr(args, "verbose", False))
+
     for idx, (game, opening_match, skipped, save_msg) in enumerate(results):
         if idx > 0:
             print()
+        user_color = _resolve_user_color(game, target_user)
         _print_analyzed_game(
             game,
             opening_match,
             skipped=skipped,
             save_msg=save_msg,
             engine_ran=engine_path is not None,
+            user_color=user_color,
+            verbose=verbose,
         )
 
     if multi_game:
@@ -988,6 +1133,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Re-analyze even if an analyzed record already exists in SQLite",
+    )
+    p_analyze.add_argument(
+        "--player",
+        type=str,
+        help="Target player username for highlight filtering when using --pgn or --file (default: --username or $CHESSCOM_USER)",
+    )
+    p_analyze.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Show all tactical/critical highlights across both sides including opening book moves",
     )
     p_analyze.add_argument("--json", action="store_true", help="Output result as JSON")
 

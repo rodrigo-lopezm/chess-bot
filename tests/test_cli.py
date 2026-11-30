@@ -868,3 +868,159 @@ def test_analyze_limit_validation(
     err_gid = capsys.readouterr().err
     assert ret_gid == 1
     assert "--game-id cannot be used when analyzing multiple games" in err_gid
+
+
+REFERENCE_PGN = """[Event "Live Chess"]
+[Site "Chess.com"]
+[Date "2026.11.28"]
+[White "A_french_man"]
+[Black "Itz_Dko"]
+[Result "0-1"]
+[TimeControl "600"]
+
+1. e4 e5 2. Nf3 Nf6 3. d4 exd4 4. Nxd4 Nxe4 5. Bb5 c6 6. Bc4 b5 7. Qd3 Nc5
+8. Qe2+ Be7 9. Nf5 bxc4 10. Qxe7+ Qxe7+ 11. Nxe7 Kxe7 12. O-O d5 13. Re1+ Kf8
+14. b4 Ne4 15. f3 Ng5 16. Re5 Ne6 17. Nc3 d4 18. Ne4 f6 19. Ra5 f5 20. Nd6 Bd7
+21. Nxc4 g5 22. Bb2 Nf4 23. Bxd4 Ne2+ 24. Kf2 Nxd4 25. c3 Nc2 26. Rc1 Nxb4
+27. cxb4 c5 28. Rxc5 Nc6 29. b5 Nd4 30. Rd1 Nxb5 31. Rxd7 Ke8 32. Rg7 Kf8
+33. Rcc7 Nxc7 34. Rxg5 Ne6 35. Rxf5+ Ke7 36. g4 Nd4 37. Re5+ Ne6 38. a4 Rac8
+39. Nb6 axb6 40. f4 Rc5 41. g5 Rxe5 42. fxe5 Nxg5 43. h4 Ne4+ 44. Kf3 Nc5
+45. Kf4 Nxa4 46. Kf5 Rf8+ 47. Ke4 Nc5+ 48. Kd5 Rf4 49. e6 Rxh4 50. Kc6 Nxe6
+51. Kxb6 h5 52. Kc6 Rd4 53. Kb5 h4 54. Kc6 h3 55. Kb7 h2 56. Kb6 h1=Q
+57. Kb5 Qc1 58. Kb6 Rb4+ 59. Ka5 Qb1 60. Ka6 Ra4# 0-1"""
+
+
+def test_analyze_reference_pgn_default_filtering_vs_verbose(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Default analyze filters highlights to user_color + meaningful impact + post-book; --verbose shows all."""
+    # Per-ply synthetic engine data matching key turning points of A_french_man vs Itz_Dko
+    # (Petrov's Defense: out_of_book_ply = 5, i.e. 3. d4).
+    ply_evals: dict[int, tuple[MoveClassification, float, str | None, int | None, list[str]]] = {
+        1: (MoveClassification.BEST, 0.54, "e4", None, []),
+        2: (MoveClassification.GREAT, 0.44, "e5", None, []),
+        3: (MoveClassification.GREAT, 0.55, "Nf3", None, []),          # White in-book, loss=0.01 < 0.04
+        4: (MoveClassification.GREAT, 0.44, "Nf6", None, []),          # Black in-book, has tactical fact
+        5: (MoveClassification.GREAT, 0.55, "Nxe5", None, []),         # White at out_of_book_ply=5
+        6: (MoveClassification.GREAT, 0.44, "exd4", None, []),
+        7: (MoveClassification.GOOD, 0.47, "e5", None, []),            # White Good with loss=0.09 >= 0.04
+        9: (MoveClassification.MISTAKE, 0.22, "Qe2", None, []),        # White Mistake
+        11: (MoveClassification.BLUNDER, 0.05, "Bd3", None, []),       # White Blunder (no tactical facts)
+        13: (MoveClassification.BLUNDER, 0.01, "Bd3", None, []),       # White Blunder
+        17: (MoveClassification.INACCURACY, 0.35, "Nf5", None, []),    # White Inaccuracy
+        18: (MoveClassification.BLUNDER, 0.00, "d5", None, []),        # Black Blunder (opponent)
+        19: (MoveClassification.BLUNDER, 0.00, "Nxg7+", None, []),     # White Blunder initiating e7 exchange
+        20: (MoveClassification.BEST, 1.00, "Qxe7+", None, []),        # Black recapture
+        21: (MoveClassification.BEST, 0.00, "Nxe7", None, []),         # White recapture (Best, loss=0.0)
+        22: (MoveClassification.BEST, 1.00, "Kxe7", None, []),         # Black recapture
+        66: (MoveClassification.EXCELLENT, 0.96, "Nxc7", None, []),    # Black capture sets prev_exp=0.96
+        67: (MoveClassification.EXCELLENT, 0.00, "Rxc7", None, []),    # White Excellent with loss=0.04 >= 0.04
+        116: (MoveClassification.BEST, 1.00, "Rb4+", 1, ["Ka5", "Qa3#"]),
+        117: (MoveClassification.BEST, 0.00, "Ka5", -1, ["Qa3#"]),
+        118: (MoveClassification.BEST, 1.00, "Qa3#", 1, ["Ka6", "Ra4#"]),
+        119: (MoveClassification.BEST, 0.00, "Ka6", -1, ["Ra4#"]),
+        120: (MoveClassification.BEST, 1.00, "Ra4#", 0, []),
+    }
+
+    class ReferenceEvaluator:
+        def __init__(self, engine_path: str, depth: int) -> None:
+            self.ply = 0
+
+        def __enter__(self) -> ReferenceEvaluator:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def evaluate_move(self, board: object, move: object) -> MoveEvaluation:
+            self.ply += 1
+            cls, exp, best_san, score_mate, pv = ply_evals.get(
+                self.ply,
+                (MoveClassification.BEST, 0.50, None, None, []),
+            )
+            return MoveEvaluation(
+                score_cp=None if score_mate is not None else 0,
+                score_mate=score_mate,
+                wdl_win=exp,
+                wdl_draw=0.0,
+                wdl_loss=1.0 - exp,
+                eval_expectation=exp,
+                best_move_san=best_san,
+                best_move_uci=None,
+                classification=cls,
+                pv=pv,
+            )
+
+    monkeypatch.setattr("chess_bot.cli.StockfishEvaluator", ReferenceEvaluator)
+
+    # 1. Default mode for A_french_man (White)
+    ret_default = main([
+        "analyze",
+        "--pgn", REFERENCE_PGN,
+        "--player", "A_french_man",
+        "--engine", "mock-sf",
+    ])
+    out_default = capsys.readouterr().out
+    assert ret_default == 0
+    assert "for A_french_man [White]" in out_default
+
+    # Meaningful White moves at/after out_of_book_ply=5 are included
+    assert "Ply  5 (d4)" in out_default
+    assert "Ply  7 (Nxd4)" in out_default
+    assert "Ply  9 (Bb5)" in out_default
+    assert "Ply 11 (Bc4)" in out_default
+    assert "Ply 13 (Qd3)" in out_default
+    assert "Ply 17 (Nf5)" in out_default
+    assert "Ply 19 (Qxe7+)" in out_default
+    assert "Ply 67 (Rxg5)" in out_default
+
+    # Low-impact opening moves (< out_of_book_ply=5) are suppressed
+    assert "Ply  1 (e4)" not in out_default
+    assert "Ply  3 (Nf3)" not in out_default
+    assert "Ply  4 (Nf6)" not in out_default
+
+    # Opponent (Black) moves and zero-impact Best moves are suppressed
+    assert "Ply 18 (bxc4)" not in out_default
+    assert "Ply 21 (Nxe7)" not in out_default
+    assert "Ply 117 (Ka5)" not in out_default
+    assert "Ply 118 (Qb1)" not in out_default
+    assert "undefended" not in out_default.lower()
+
+    # 2. --verbose shows opening book moves, opponent moves, and mate attribution cleanly
+    ret_verbose = main([
+        "analyze",
+        "--pgn", REFERENCE_PGN,
+        "--player", "A_french_man",
+        "--engine", "mock-sf",
+        "--verbose",
+    ])
+    out_verbose = capsys.readouterr().out
+    assert ret_verbose == 0
+    assert "verbose" in out_verbose
+    assert "Ply  3 (Nf3)" in out_verbose
+    assert "Ply  4 (Nf6)" in out_verbose
+    assert "Ply 18 (bxc4)" in out_verbose
+    assert "Ply 117 (Ka5)" in out_verbose
+    assert "Allowed mate in 1: Black can deliver checkmate with Qa3#" in out_verbose
+    assert "Ply 118 (Qb1)" in out_verbose
+    assert "Missed checkmate: Black could have played Qa3# instead of Qb1" in out_verbose
+    assert "Ply 119 (Ka6)" in out_verbose
+    assert "Allowed mate in 1: Black can deliver checkmate with Ra4#" in out_verbose
+    assert "Captured hanging queen on e7" not in out_verbose
+    assert "undefended" not in out_verbose.lower()
+
+    # 3. CHESSCOM_USER targeting Black (Itz_Dko) filters default highlights to Black moves
+    monkeypatch.setenv("CHESSCOM_USER", "Itz_Dko")
+    ret_black = main([
+        "analyze",
+        "--pgn", REFERENCE_PGN,
+        "--engine", "mock-sf",
+    ])
+    out_black = capsys.readouterr().out
+    assert ret_black == 0
+    assert "for Itz_Dko [Black]" in out_black
+    assert "Ply 18 (bxc4)" in out_black
+    assert "Ply 13 (Qd3)" not in out_black
+    assert "Ply  4 (Nf6)" not in out_black
+
