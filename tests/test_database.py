@@ -496,3 +496,112 @@ def test_explorer_cache_crud_and_key_isolation(db: Database) -> None:
     assert db.get_explorer_cache(fen, "masters", "hash_a") is None
     assert db.count_explorer_cache() == 2
 
+
+def test_coach_usage_ledger_and_time_window_aggregation(db: Database) -> None:
+    """Verify coach_usage logging, daily request counts, and monthly token/cost totals."""
+    from datetime import datetime, timezone
+
+    cursor = db._conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+    )
+    tables = {row["name"] for row in cursor.fetchall()}
+    assert {"coach_cache", "coach_usage", "coach_settings"} <= tables
+
+    # Previous month entry (must be excluded from current month & today)
+    db.record_coach_usage(
+        provider="gemini",
+        model="gemini-2.0-flash",
+        prompt_type="move_explanation",
+        input_tokens=500,
+        output_tokens=200,
+        estimated_cost_usd=0.05,
+        created_at="2026-10-31T23:55:00+00:00",
+    )
+    # Earlier this month (included in month totals, excluded from today)
+    db.record_coach_usage(
+        provider="openai",
+        model="gpt-4o-mini",
+        prompt_type="game_summary",
+        input_tokens=1000,
+        output_tokens=300,
+        estimated_cost_usd=0.12,
+        created_at="2026-11-15T12:00:00+00:00",
+    )
+    # Today's two uncached calls
+    db.record_coach_usage(
+        provider="gemini",
+        model="gemini-2.0-flash",
+        prompt_type="move_explanation",
+        input_tokens=400,
+        output_tokens=150,
+        estimated_cost_usd=0.02,
+        created_at="2026-11-30T08:00:00+00:00",
+    )
+    db.record_coach_usage(
+        provider="gemini",
+        model="gemini-2.0-flash",
+        prompt_type="move_explanation",
+        input_tokens=600,
+        output_tokens=250,
+        estimated_cost_usd=0.03,
+        created_at="2026-11-30T19:00:00+00:00",
+    )
+
+    as_of = datetime(2026, 11, 30, 20, 0, 0, tzinfo=timezone.utc)
+    assert db.get_coach_daily_request_count(as_of=as_of) == 2
+
+    monthly = db.get_coach_monthly_usage(as_of=as_of)
+    assert monthly["month"] == "2026-11"
+    assert monthly["monthly_requests"] == 3
+    assert monthly["monthly_input_tokens"] == 2000
+    assert monthly["monthly_output_tokens"] == 700
+    assert monthly["monthly_tokens"] == 2700
+    assert monthly["monthly_cost_usd"] == pytest.approx(0.17, abs=1e-6)
+
+    status = db.get_coach_budget_status(as_of=as_of)
+    assert status["requests_today"] == 2
+    assert status["monthly_tokens"] == 2700
+    assert status["monthly_cost_usd"] == pytest.approx(0.17, abs=1e-6)
+    assert status["max_requests_per_day"] == 30
+    assert status["max_monthly_usd"] == pytest.approx(1.00)
+    assert status["max_output_tokens"] == 600
+
+
+def test_coach_settings_env_defaults_and_sqlite_overrides(
+    db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify .env defaults apply until overridden in SQLite coach_settings."""
+    monkeypatch.setenv("COACH_MAX_REQUESTS_PER_DAY", "15")
+    monkeypatch.setenv("COACH_MAX_MONTHLY_USD", "2.50")
+    monkeypatch.setenv("COACH_MAX_OUTPUT_TOKENS", "450")
+
+    limits = db.get_coach_budget_limits()
+    assert limits == {
+        "max_requests_per_day": 15,
+        "max_monthly_usd": 2.5,
+        "max_output_tokens": 450,
+    }
+
+    # SQLite overrides win over environment defaults
+    updated = db.update_coach_budget_limits(
+        max_requests_per_day=5,
+        max_monthly_usd=0.25,
+        max_output_tokens=300,
+    )
+    assert updated == {
+        "max_requests_per_day": 5,
+        "max_monthly_usd": 0.25,
+        "max_output_tokens": 300,
+    }
+    assert db.get_coach_budget_limits() == updated
+
+    # Reject negative numbers
+    with pytest.raises(ValueError):
+        db.update_coach_budget_limits(max_requests_per_day=-1)
+    with pytest.raises(ValueError):
+        db.update_coach_budget_limits(max_monthly_usd=-0.01)
+    with pytest.raises(ValueError):
+        db.update_coach_budget_limits(max_output_tokens=-10)
+
+

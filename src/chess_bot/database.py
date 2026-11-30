@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import os
 import sqlite3
 from pathlib import Path
@@ -12,6 +13,34 @@ from typing import Any, Mapping, Optional, Sequence, Union
 from chess_bot.models import AnalyzedGame, EvaluatedMove, MoveClassification
 
 DEFAULT_DB_PATH = Path("data/chess_bot.db")
+
+DEFAULT_COACH_MAX_REQUESTS_PER_DAY: int = 30
+DEFAULT_COACH_MAX_MONTHLY_USD: float = 1.00
+DEFAULT_COACH_MAX_OUTPUT_TOKENS: int = 600
+
+
+def _parse_non_negative_int_env(env_var: str, default: int) -> int:
+    """Read a non-negative integer from environment variables with safe fallback."""
+    raw = os.environ.get(env_var)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return default
+    return parsed if parsed >= 0 else default
+
+
+def _parse_non_negative_float_env(env_var: str, default: float) -> float:
+    """Read a finite non-negative float from environment variables with safe fallback."""
+    raw = os.environ.get(env_var)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = float(raw.strip())
+    except ValueError:
+        return default
+    return parsed if math.isfinite(parsed) and parsed >= 0.0 else default
 
 
 class Database:
@@ -112,11 +141,39 @@ class Database:
                     PRIMARY KEY (fen, source, params_hash)
                 );
 
+                CREATE TABLE IF NOT EXISTS coach_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    prompt_type TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    response_text TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS coach_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    prompt_type TEXT NOT NULL,
+                    input_tokens INTEGER NOT NULL,
+                    output_tokens INTEGER NOT NULL,
+                    estimated_cost_usd REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS coach_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_moves_game_id ON moves(game_id);
                 CREATE INDEX IF NOT EXISTS idx_moves_classification ON moves(classification);
                 CREATE INDEX IF NOT EXISTS idx_games_analyzed ON games(analyzed);
                 CREATE INDEX IF NOT EXISTS idx_puzzle_cards_next_review ON puzzle_cards(next_review_at);
                 CREATE INDEX IF NOT EXISTS idx_explorer_cache_fetched_at ON explorer_cache(fetched_at);
+                CREATE INDEX IF NOT EXISTS idx_coach_usage_created_at ON coach_usage(created_at);
+                CREATE INDEX IF NOT EXISTS idx_coach_cache_created_at ON coach_cache(created_at);
                 """
             )
         self._migrate_schema()
@@ -650,6 +707,293 @@ class Database:
         cursor = self._conn.execute("SELECT COUNT(*) AS count FROM explorer_cache")
         row = cursor.fetchone()
         return int(row["count"]) if row else 0
+
+    # =========================================================================
+    # AI Coach Cache, Usage Ledger & Editable Budget Settings (Phase 6)
+    # =========================================================================
+
+    def get_coach_cache(self, cache_key: str) -> Optional[dict[str, Any]]:
+        """Retrieve a cached AI Coach response by cache_key, or None if missing."""
+        cursor = self._conn.execute(
+            """
+            SELECT cache_key, prompt_type, provider, model, response_text, created_at
+            FROM coach_cache
+            WHERE cache_key = ?
+            """,
+            (cache_key,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        return {
+            "cache_key": row["cache_key"],
+            "prompt_type": row["prompt_type"],
+            "provider": row["provider"],
+            "model": row["model"],
+            "response_text": row["response_text"],
+            "created_at": row["created_at"],
+        }
+
+    def set_coach_cache(
+        self,
+        cache_key: str,
+        prompt_type: str,
+        provider: str,
+        model: str,
+        response_text: str,
+        created_at: Optional[str] = None,
+    ) -> None:
+        """Idempotently persist an AI Coach explanation in coach_cache."""
+        timestamp = created_at or datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO coach_cache (
+                    cache_key, prompt_type, provider, model, response_text, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    prompt_type = excluded.prompt_type,
+                    provider = excluded.provider,
+                    model = excluded.model,
+                    response_text = excluded.response_text,
+                    created_at = excluded.created_at
+                """,
+                (cache_key, prompt_type, provider, model, response_text, timestamp),
+            )
+
+    def count_coach_cache(self) -> int:
+        """Return total number of cached AI Coach responses."""
+        cursor = self._conn.execute("SELECT COUNT(*) AS count FROM coach_cache")
+        row = cursor.fetchone()
+        return int(row["count"]) if row else 0
+
+    def record_coach_usage(
+        self,
+        *,
+        provider: str,
+        model: str,
+        prompt_type: str,
+        input_tokens: int,
+        output_tokens: int,
+        estimated_cost_usd: float,
+        created_at: Optional[str] = None,
+    ) -> int:
+        """Log an uncached AI Coach LLM API call in coach_usage and return its row id."""
+        if input_tokens < 0 or output_tokens < 0:
+            raise ValueError("Token counts must be non-negative integers.")
+        if not math.isfinite(estimated_cost_usd) or estimated_cost_usd < 0.0:
+            raise ValueError("estimated_cost_usd must be a finite non-negative number.")
+
+        timestamp = created_at or datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO coach_usage (
+                    created_at, provider, model, prompt_type,
+                    input_tokens, output_tokens, estimated_cost_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    timestamp,
+                    provider,
+                    model,
+                    prompt_type,
+                    int(input_tokens),
+                    int(output_tokens),
+                    float(estimated_cost_usd),
+                ),
+            )
+            return int(cursor.lastrowid or 0)
+
+    def list_coach_usage(self, limit: Optional[int] = None) -> list[dict[str, Any]]:
+        """List logged coach_usage rows newest-first."""
+        sql = """
+            SELECT id, created_at, provider, model, prompt_type,
+                   input_tokens, output_tokens, estimated_cost_usd
+            FROM coach_usage
+            ORDER BY id DESC
+        """
+        params: list[Any] = []
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        cursor = self._conn.execute(sql, params)
+        return [
+            {
+                "id": int(row["id"]),
+                "created_at": row["created_at"],
+                "provider": row["provider"],
+                "model": row["model"],
+                "prompt_type": row["prompt_type"],
+                "input_tokens": int(row["input_tokens"]),
+                "output_tokens": int(row["output_tokens"]),
+                "estimated_cost_usd": float(row["estimated_cost_usd"]),
+            }
+            for row in cursor.fetchall()
+        ]
+
+    def get_coach_daily_request_count(self, as_of: Optional[datetime] = None) -> int:
+        """Return count of uncached AI Coach requests logged on the UTC day of ``as_of``."""
+        now_utc = (as_of or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        day_prefix = now_utc.strftime("%Y-%m-%d")
+        cursor = self._conn.execute(
+            "SELECT COUNT(*) AS count FROM coach_usage WHERE substr(created_at, 1, 10) = ?",
+            (day_prefix,),
+        )
+        row = cursor.fetchone()
+        return int(row["count"]) if row else 0
+
+    def get_coach_monthly_usage(self, as_of: Optional[datetime] = None) -> dict[str, Any]:
+        """Return current UTC month's aggregate tokens, request count, and estimated USD cost."""
+        now_utc = (as_of or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        month_prefix = now_utc.strftime("%Y-%m")
+        cursor = self._conn.execute(
+            """
+            SELECT
+                COUNT(*) AS request_count,
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(estimated_cost_usd), 0.0) AS estimated_cost_usd
+            FROM coach_usage
+            WHERE substr(created_at, 1, 7) = ?
+            """,
+            (month_prefix,),
+        )
+        row = cursor.fetchone()
+        input_tokens = int(row["input_tokens"]) if row else 0
+        output_tokens = int(row["output_tokens"]) if row else 0
+        return {
+            "month": month_prefix,
+            "monthly_requests": int(row["request_count"]) if row else 0,
+            "monthly_input_tokens": input_tokens,
+            "monthly_output_tokens": output_tokens,
+            "monthly_tokens": input_tokens + output_tokens,
+            "monthly_cost_usd": round(float(row["estimated_cost_usd"]), 6) if row else 0.0,
+        }
+
+    def get_coach_setting(self, key: str) -> Optional[str]:
+        """Retrieve a raw string value from coach_settings, or None if unset."""
+        cursor = self._conn.execute(
+            "SELECT value FROM coach_settings WHERE key = ?",
+            (key,),
+        )
+        row = cursor.fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_coach_setting(
+        self,
+        key: str,
+        value: str,
+        updated_at: Optional[str] = None,
+    ) -> None:
+        """Upsert a key-value entry in coach_settings."""
+        timestamp = updated_at or datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO coach_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, timestamp),
+            )
+
+    def get_coach_budget_limits(self) -> dict[str, Any]:
+        """Read active AI Coach budget limits from coach_settings with .env defaults."""
+        default_req = _parse_non_negative_int_env(
+            "COACH_MAX_REQUESTS_PER_DAY",
+            DEFAULT_COACH_MAX_REQUESTS_PER_DAY,
+        )
+        default_usd = _parse_non_negative_float_env(
+            "COACH_MAX_MONTHLY_USD",
+            DEFAULT_COACH_MAX_MONTHLY_USD,
+        )
+        default_tokens = _parse_non_negative_int_env(
+            "COACH_MAX_OUTPUT_TOKENS",
+            DEFAULT_COACH_MAX_OUTPUT_TOKENS,
+        )
+
+        raw_req = self.get_coach_setting("max_requests_per_day")
+        raw_usd = self.get_coach_setting("max_monthly_usd")
+        raw_tokens = self.get_coach_setting("max_output_tokens")
+
+        max_requests = default_req
+        if raw_req is not None:
+            try:
+                parsed = int(raw_req)
+                if parsed >= 0:
+                    max_requests = parsed
+            except ValueError:
+                pass
+
+        max_monthly_usd = default_usd
+        if raw_usd is not None:
+            try:
+                parsed_f = float(raw_usd)
+                if math.isfinite(parsed_f) and parsed_f >= 0.0:
+                    max_monthly_usd = parsed_f
+            except ValueError:
+                pass
+
+        max_output_tokens = default_tokens
+        if raw_tokens is not None:
+            try:
+                parsed_t = int(raw_tokens)
+                if parsed_t >= 0:
+                    max_output_tokens = parsed_t
+            except ValueError:
+                pass
+
+        return {
+            "max_requests_per_day": max_requests,
+            "max_monthly_usd": round(max_monthly_usd, 6),
+            "max_output_tokens": max_output_tokens,
+        }
+
+    def update_coach_budget_limits(
+        self,
+        *,
+        max_requests_per_day: Optional[int] = None,
+        max_monthly_usd: Optional[float] = None,
+        max_output_tokens: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Validate and persist user-editable AI Coach budget overrides in coach_settings."""
+        if max_requests_per_day is not None:
+            if isinstance(max_requests_per_day, bool) or max_requests_per_day < 0:
+                raise ValueError("max_requests_per_day must be a non-negative integer.")
+            self.set_coach_setting("max_requests_per_day", str(int(max_requests_per_day)))
+
+        if max_monthly_usd is not None:
+            if (
+                isinstance(max_monthly_usd, bool)
+                or not math.isfinite(float(max_monthly_usd))
+                or float(max_monthly_usd) < 0.0
+            ):
+                raise ValueError("max_monthly_usd must be a finite non-negative number.")
+            self.set_coach_setting("max_monthly_usd", f"{float(max_monthly_usd):.6f}")
+
+        if max_output_tokens is not None:
+            if isinstance(max_output_tokens, bool) or max_output_tokens < 0:
+                raise ValueError("max_output_tokens must be a non-negative integer.")
+            self.set_coach_setting("max_output_tokens", str(int(max_output_tokens)))
+
+        return self.get_coach_budget_limits()
+
+    def get_coach_budget_status(self, as_of: Optional[datetime] = None) -> dict[str, Any]:
+        """Return combined current usage and active AI Coach budget limits."""
+        requests_today = self.get_coach_daily_request_count(as_of=as_of)
+        monthly = self.get_coach_monthly_usage(as_of=as_of)
+        limits = self.get_coach_budget_limits()
+        return {
+            "requests_today": requests_today,
+            "monthly_cost_usd": monthly["monthly_cost_usd"],
+            "monthly_tokens": monthly["monthly_tokens"],
+            "max_requests_per_day": limits["max_requests_per_day"],
+            "max_monthly_usd": limits["max_monthly_usd"],
+            "max_output_tokens": limits["max_output_tokens"],
+        }
 
     @staticmethod
     def _row_to_puzzle_card(row: sqlite3.Row) -> dict[str, Any]:
