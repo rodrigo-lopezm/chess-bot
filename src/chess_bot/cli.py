@@ -7,6 +7,8 @@ and SQLite persistence (database.py).
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
+import io
 import json
 import os
 import sys
@@ -15,11 +17,14 @@ from typing import Optional, Sequence
 
 import chess
 import chess.pgn
-import io
+import chess.engine
+import httpx
 
 from chess_bot.database import Database, DEFAULT_DB_PATH
-from chess_bot.models import AnalyzedGame, EvaluatedMove, MoveClassification
-from chess_bot.openings import OpeningBook, OpeningMatch, detect_opening, get_default_book
+from chess_bot.engine import StockfishEvaluator
+from chess_bot.ingestion import ChessComClient, parse_clock
+from chess_bot.models import AnalyzedGame, EvaluatedMove
+from chess_bot.openings import OpeningBook, detect_opening
 from chess_bot.tactics import (
     extract_tactical_facts,
     get_hanging_pieces,
@@ -343,7 +348,7 @@ def handle_db(args: argparse.Namespace) -> int:
 # ============================================================================
 
 def handle_analyze(args: argparse.Namespace) -> int:
-    """Analyze a PGN game: detect opening, compute tactical facts, and optionally save to DB."""
+    """Analyze a PGN game and optionally evaluate it with Stockfish or save it."""
     pgn_text = ""
     if args.file:
         path = Path(args.file)
@@ -353,8 +358,18 @@ def handle_analyze(args: argparse.Namespace) -> int:
         pgn_text = path.read_text(encoding="utf-8")
     elif args.pgn:
         pgn_text = args.pgn
+    elif args.username:
+        try:
+            pgns = ChessComClient().fetch_games(args.username, limit=1)
+        except (ValueError, httpx.HTTPError, OSError) as exc:
+            sys.stderr.write(f"Error fetching Chess.com games: {exc}\n")
+            return 1
+        if not pgns:
+            sys.stderr.write(f"Error: no archived games found for '{args.username}'.\n")
+            return 1
+        pgn_text = pgns[0]
     else:
-        sys.stderr.write("Error: either --pgn or --file must be specified.\n")
+        sys.stderr.write("Error: specify --pgn, --file, or --username.\n")
         return 1
 
     parsed_game = chess.pgn.read_game(io.StringIO(pgn_text))
@@ -374,34 +389,17 @@ def handle_analyze(args: argparse.Namespace) -> int:
     time_control = headers.get("TimeControl", None)
     game_id = args.game_id or headers.get("Link", f"{white}_vs_{black}_{date}".replace(" ", "_"))
 
-    # Tactical fact extraction per move
-    board = parsed_game.board()
-    evaluated_moves: list[EvaluatedMove] = []
-    tactical_summary: list[tuple[int, str, list[str]]] = []
-
-    for ply, move in enumerate(parsed_game.mainline_moves(), start=1):
-        fen_before = board.fen()
-        san = board.san(move)
-        uci = move.uci()
-
-        # Deterministic tactical fact extraction
-        facts = extract_tactical_facts(board_before=board, move=move)
-
-        board.push(move)
-        fen_after = board.fen()
-
-        ev_move = EvaluatedMove(
-            ply=ply,
-            move_san=san,
-            move_uci=uci,
-            fen_before=fen_before,
-            fen_after=fen_after,
-            tactical_facts=facts,
+    try:
+        evaluator_context = (
+            StockfishEvaluator(args.engine, depth=args.depth)
+            if args.engine
+            else nullcontext(None)
         )
-        evaluated_moves.append(ev_move)
-
-        if facts:
-            tactical_summary.append((ply, san, facts))
+        with evaluator_context as evaluator:
+            evaluated_moves, tactical_summary = _evaluate_game_moves(parsed_game, evaluator)
+    except (OSError, chess.engine.EngineError, ValueError) as exc:
+        sys.stderr.write(f"Error analyzing game: {exc}\n")
+        return 1
 
     analyzed_game = AnalyzedGame(
         game_id=game_id,
@@ -413,7 +411,7 @@ def handle_analyze(args: argparse.Namespace) -> int:
         opening_name=opening_match.name,
         result=result,
         pgn=pgn_text,
-        analyzed=True,
+        analyzed=args.engine is not None,
         moves=evaluated_moves,
     )
 
@@ -439,6 +437,8 @@ def handle_analyze(args: argparse.Namespace) -> int:
     print(f"Out of Book:     Ply {opening_match.out_of_book_ply or 'N/A'} ({opening_match.out_of_book_move or 'in book'})")
     print(f"Transposition:   {'Yes' if opening_match.is_transposition else 'No'}")
     print(f"Total Plies:     {len(evaluated_moves)}")
+    if args.engine is None:
+        print("Engine Evaluation: Not run (pass --engine to enable Stockfish)")
 
     print(f"\nTactical Highlights ({len(tactical_summary)} moves with tactical facts):")
     if tactical_summary:
@@ -450,6 +450,49 @@ def handle_analyze(args: argparse.Namespace) -> int:
         print("  None detected.")
 
     return 0
+
+
+def _evaluate_game_moves(
+    parsed_game: chess.pgn.Game,
+    evaluator: StockfishEvaluator | None,
+) -> tuple[list[EvaluatedMove], list[tuple[int, str, list[str]]]]:
+    """Build per-move engine and tactical results for a parsed PGN."""
+    board = parsed_game.board()
+    evaluated_moves: list[EvaluatedMove] = []
+    tactical_summary: list[tuple[int, str, list[str]]] = []
+
+    for ply, node in enumerate(parsed_game.mainline(), start=1):
+        move = node.move
+        fen_before = board.fen()
+        san = board.san(move)
+        facts = extract_tactical_facts(board_before=board, move=move)
+        engine_result = evaluator.evaluate_move(board, move) if evaluator is not None else None
+        board.push(move)
+
+        evaluated_moves.append(
+            EvaluatedMove(
+                ply=ply,
+                move_san=san,
+                move_uci=move.uci(),
+                fen_before=fen_before,
+                fen_after=board.fen(),
+                score_cp=engine_result.score_cp if engine_result else None,
+                score_mate=engine_result.score_mate if engine_result else None,
+                wdl_win=engine_result.wdl_win if engine_result else None,
+                wdl_draw=engine_result.wdl_draw if engine_result else None,
+                wdl_loss=engine_result.wdl_loss if engine_result else None,
+                eval_expectation=engine_result.eval_expectation if engine_result else None,
+                best_move_san=engine_result.best_move_san if engine_result else None,
+                best_move_uci=engine_result.best_move_uci if engine_result else None,
+                classification=engine_result.classification if engine_result else None,
+                clock_seconds=parse_clock(node.comment),
+                tactical_facts=facts,
+                pv=engine_result.pv if engine_result else [],
+            )
+        )
+        if facts:
+            tactical_summary.append((ply, san, facts))
+    return evaluated_moves, tactical_summary
 
 
 # ============================================================================
@@ -489,11 +532,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Subcommand: analyze
     p_analyze = subparsers.add_parser("analyze", help="Analyze PGN game with openings, tactics, and DB storage")
-    p_analyze.add_argument("--pgn", type=str, help="PGN game string")
-    p_analyze.add_argument("--file", type=str, help="Path to PGN file")
+    analyze_source = p_analyze.add_mutually_exclusive_group()
+    analyze_source.add_argument("--pgn", type=str, help="PGN game string")
+    analyze_source.add_argument("--file", type=str, help="Path to PGN file")
+    analyze_source.add_argument(
+        "--username", type=str, help="Fetch the user's most recent public Chess.com game"
+    )
     p_analyze.add_argument("--game-id", type=str, help="Custom game ID (default: White_vs_Black_Date)")
     p_analyze.add_argument("--save", action="store_true", help="Persist analyzed game into SQLite database")
     p_analyze.add_argument("--db", type=str, help="Path to SQLite database file")
+    p_analyze.add_argument("--engine", type=str, help="Stockfish-compatible UCI executable")
+    p_analyze.add_argument("--depth", type=int, default=12, help="Engine search depth (default: 12)")
     p_analyze.add_argument("--json", action="store_true", help="Output result as JSON")
 
     return parser

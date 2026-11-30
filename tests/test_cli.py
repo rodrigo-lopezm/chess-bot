@@ -8,6 +8,7 @@ import pytest
 
 from chess_bot.cli import main
 from chess_bot.database import Database
+from chess_bot.engine import MoveEvaluation
 from chess_bot.models import AnalyzedGame, EvaluatedMove, MoveClassification
 
 
@@ -62,9 +63,10 @@ def test_openings_missing_input(capsys: pytest.CaptureFixture[str]) -> None:
     assert "either --pgn or --file must be specified" in captured.err
 
 
-def test_openings_file_not_found(capsys: pytest.CaptureFixture[str]) -> None:
+def test_openings_file_not_found(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Test error handling when PGN file does not exist."""
-    ret = main(["openings", "--file", "/non/existent/path/game.pgn"])
+    missing_file = tmp_path / "missing.pgn"
+    ret = main(["openings", "--file", str(missing_file)])
     captured = capsys.readouterr()
     assert ret == 1
     assert "file not found" in captured.err
@@ -258,3 +260,76 @@ def test_analyze_json(capsys: pytest.CaptureFixture[str]) -> None:
     data = json.loads(captured.out)
     assert data["opening_name"] is not None
     assert len(data["moves"]) == 4
+    assert data["analyzed"] is False
+
+
+def test_analyze_with_engine(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Test that the CLI persists mocked Stockfish evaluations without launching an engine."""
+    class FakeEvaluator:
+        def __init__(self, engine_path: str, depth: int) -> None:
+            """Record and verify the requested engine settings."""
+            assert engine_path == "mock-stockfish"
+            assert depth == 4
+
+        def __enter__(self) -> FakeEvaluator:
+            """Return the fake evaluator."""
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            """Match the evaluator context manager interface."""
+            return None
+
+        def evaluate_move(self, board: object, move: object) -> MoveEvaluation:
+            """Return stable engine data for a single move."""
+            return MoveEvaluation(
+                score_cp=24,
+                score_mate=None,
+                wdl_win=0.4,
+                wdl_draw=0.5,
+                wdl_loss=0.1,
+                eval_expectation=0.65,
+                best_move_san="e4",
+                best_move_uci="e2e4",
+                classification=MoveClassification.BEST,
+                pv=["e5"],
+            )
+
+    monkeypatch.setattr("chess_bot.cli.StockfishEvaluator", FakeEvaluator)
+    ret = main(["analyze", "--pgn", "1. e4", "--engine", "mock-stockfish", "--depth", "4", "--json"])
+    captured = capsys.readouterr()
+
+    assert ret == 0
+    result = json.loads(captured.out)
+    assert result["analyzed"] is True
+    assert result["moves"][0]["classification"] == "Best"
+    assert result["moves"][0]["score_cp"] == 24
+
+
+def test_analyze_parses_pgn_clock(capsys: pytest.CaptureFixture[str]) -> None:
+    """Test PGN clock annotations are saved as seconds without engine analysis."""
+    pgn = '1. e4 {[%clk 0:04:59.5]}'
+    ret = main(["analyze", "--pgn", pgn, "--json"])
+    captured = capsys.readouterr()
+
+    assert ret == 0
+    result = json.loads(captured.out)
+    assert result["moves"][0]["clock_seconds"] == 299.5
+
+
+def test_analyze_chesscom_username_is_mocked(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Test public API PGN ingestion through a mocked client."""
+    class FakeClient:
+        def fetch_games(self, username: str, limit: int | None = None) -> list[str]:
+            """Return a fixture PGN without making a network request."""
+            assert username == "example"
+            assert limit == 1
+            return ['[White "Alice"]\n[Black "Bob"]\n\n1. e4']
+
+    monkeypatch.setattr("chess_bot.cli.ChessComClient", FakeClient)
+    ret = main(["analyze", "--username", "example", "--json"])
+    captured = capsys.readouterr()
+
+    assert ret == 0
+    assert json.loads(captured.out)["white"] == "Alice"
