@@ -1027,11 +1027,13 @@ def handle_train(args: argparse.Namespace) -> int:
             player = (args.player or os.environ.get("CHESSCOM_USER") or "").strip() or None
             added = trainer.sync_from_database(
                 player=player,
-                include_mistakes=bool(args.include_mistakes),
+                include_mistakes=True,
             )
+            pruned = trainer.last_pruned_count
             stats = trainer.get_stats()
             payload = {
                 "added_cards": added,
+                "pruned_cards": pruned,
                 "total_cards": stats.total_cards,
                 "due_cards": stats.due_cards,
             }
@@ -1039,9 +1041,11 @@ def handle_train(args: argparse.Namespace) -> int:
                 print(json.dumps(payload, indent=2))
             else:
                 print("=== Puzzle Deck Sync ===")
-                print(f"Added Cards: {added}")
-                print(f"Total Cards: {stats.total_cards}")
-                print(f"Due Cards:   {stats.due_cards}")
+                print(f"Added Cards:  {added}")
+                if pruned:
+                    print(f"Pruned Cards: {pruned}")
+                print(f"Total Cards:  {stats.total_cards}")
+                print(f"Due Cards:    {stats.due_cards}")
             return 0
 
         if action == "due":

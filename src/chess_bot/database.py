@@ -554,6 +554,19 @@ class Database:
         row = cursor.fetchone()
         return int(row["count"]) if row else 0
 
+    def delete_puzzle_cards(self, card_ids: Sequence[str]) -> int:
+        """Delete puzzle cards matching ``card_ids``. Returns number of deleted rows."""
+        ids = [str(cid) for cid in card_ids if cid]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        with self._conn:
+            cursor = self._conn.execute(
+                f"DELETE FROM puzzle_cards WHERE card_id IN ({placeholders})",
+                ids,
+            )
+            return cursor.rowcount
+
     def get_explorer_cache_entry(
         self,
         fen: str,

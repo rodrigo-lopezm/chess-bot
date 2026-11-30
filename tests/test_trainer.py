@@ -119,10 +119,13 @@ def test_check_solution_accepts_uci_and_san() -> None:
 # ============================================================================
 
 def test_extract_blunder_cards_and_sqlite_trainer_lifecycle() -> None:
-    """Sync blunders/missed refutations idempotently, review due cards, and verify cascade delete."""
+    """Sync strictly Blunder/Mistake (win_prob_loss >= 0.15) cards, review, and verify cascade delete."""
     t0 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
     fen_mate = "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 4 4"
     fen_hanging_q = "r1b1kbnr/pppp1ppp/8/8/3q4/4P3/PPP2PPP/RNBQKBNR w KQkq - 0 5"
+    fen_after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+    fen_after_a6 = "rnbqkbnr/1ppppppp/p7/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
+    fen_black_turn = "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b KQkq - 3 3"
 
     game = AnalyzedGame(
         game_id="train_game_1",
@@ -131,57 +134,149 @@ def test_extract_blunder_cards_and_sqlite_trainer_lifecycle() -> None:
         date="2026-11-30",
         result="0-1",
         moves=[
-            # Normal best move -> should NOT become a card
+            # Normal Book/Best move -> MUST NOT become a card
             EvaluatedMove(
                 ply=1,
                 move_san="e4",
                 move_uci="e2e4",
                 fen_before=chess.STARTING_FEN,
-                fen_after=chess.STARTING_FEN,
+                fen_after=fen_after_e4,
+                eval_expectation=0.52,
                 best_move_san="e4",
                 best_move_uci="e2e4",
-                classification=MoveClassification.BEST,
+                classification=MoveClassification.BOOK,
             ),
             # Opponent (Black) blunder -> filtered out when player="Alice"
             EvaluatedMove(
                 ply=2,
                 move_san="a6",
                 move_uci="a7a6",
-                fen_before="rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
-                fen_after="rnbqkbnr/1ppppppp/p7/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+                fen_before=fen_after_e4,
+                fen_after=fen_after_a6,
+                eval_expectation=0.20,
                 best_move_san="e5",
                 best_move_uci="e7e5",
                 classification=MoveClassification.BLUNDER,
             ),
-            # Alice blunder (missed Scholar's mate)
+            # Alice Good move (even if eval shifted) -> MUST NOT become a card
+            EvaluatedMove(
+                ply=3,
+                move_san="Nf3",
+                move_uci="g1f3",
+                fen_before=fen_after_a6,
+                fen_after=fen_after_a6,
+                eval_expectation=0.76,
+                best_move_san="d4",
+                best_move_uci="d2d4",
+                classification=MoveClassification.GOOD,
+            ),
+            # Alice low-impact Mistake (loss = 0.08 < 0.15) -> MUST NOT become a card
+            EvaluatedMove(
+                ply=4,
+                move_san="Nc6",
+                move_uci="b8c6",
+                fen_before=fen_black_turn,
+                fen_after=fen_mate,
+                eval_expectation=0.40,
+                best_move_san="Nf6",
+                best_move_uci="g8f6",
+                classification=MoveClassification.GOOD,
+            ),
+            EvaluatedMove(
+                ply=5,
+                move_san="d3",
+                move_uci="d2d3",
+                fen_before=fen_mate,
+                fen_after=fen_mate,
+                eval_expectation=0.52,  # prev=0.40 -> expected_before=0.60 -> loss=0.08 < 0.15
+                best_move_san="Qxf7#",
+                best_move_uci="f3f7",
+                classification=MoveClassification.MISTAKE,
+            ),
+            # Setup black move giving Alice winning chance (0.95)
+            EvaluatedMove(
+                ply=6,
+                move_san="a6",
+                move_uci="a7a6",
+                fen_before=fen_black_turn,
+                fen_after=fen_mate,
+                eval_expectation=0.05,
+                best_move_san="Nf6",
+                best_move_uci="g8f6",
+                classification=MoveClassification.BLUNDER,
+            ),
+            # Alice Blunder (missed Scholar's mate, loss = 0.95 - 0.50 = 0.45 >= 0.15) -> QUALIFIES
             EvaluatedMove(
                 ply=7,
                 move_san="a3",
                 move_uci="a2a3",
                 fen_before=fen_mate,
                 fen_after=fen_mate,
+                eval_expectation=0.50,
                 best_move_san="Qxf7#",
                 best_move_uci="f3f7",
                 classification=MoveClassification.BLUNDER,
                 tactical_facts=["Missed checkmate: could have played Qxf7# instead of a3"],
             ),
-            # Alice missed free piece (even if classified Inaccuracy, still a missed refutation!)
+            # Setup black move leaving hanging queen (Alice expected_before = 0.85)
+            EvaluatedMove(
+                ply=8,
+                move_san="Qd4",
+                move_uci="d8d4",
+                fen_before=fen_black_turn,
+                fen_after=fen_hanging_q,
+                eval_expectation=0.15,
+                best_move_san="Nf6",
+                best_move_uci="g8f6",
+                classification=MoveClassification.BLUNDER,
+            ),
+            # Alice Inaccuracy with tactical fact -> MUST NOT become a card (never Inaccuracy)
             EvaluatedMove(
                 ply=9,
                 move_san="a3",
                 move_uci="a2a3",
                 fen_before=fen_hanging_q,
                 fen_after=fen_hanging_q,
+                eval_expectation=0.60,
                 best_move_san="exd4",
                 best_move_uci="e3d4",
                 classification=MoveClassification.INACCURACY,
                 tactical_facts=["Missed free piece: opponent left hanging queen on d4 (exd4), played a3"],
             ),
+            # Setup black move (Alice expected_before = 0.80)
+            EvaluatedMove(
+                ply=10,
+                move_san="Qd4",
+                move_uci="d8d4",
+                fen_before=fen_black_turn,
+                fen_after=fen_hanging_q,
+                eval_expectation=0.20,
+                best_move_san="Nf6",
+                best_move_uci="g8f6",
+                classification=MoveClassification.BLUNDER,
+            ),
+            # Alice high-impact Mistake (loss = 0.80 - 0.62 = 0.18 >= 0.15) -> QUALIFIES
+            EvaluatedMove(
+                ply=11,
+                move_san="a3",
+                move_uci="a2a3",
+                fen_before=fen_hanging_q,
+                fen_after=fen_hanging_q,
+                eval_expectation=0.62,
+                best_move_san="exd4",
+                best_move_uci="e3d4",
+                classification=MoveClassification.MISTAKE,
+                tactical_facts=["Missed free piece: could capture queen on d4 (exd4)"],
+            ),
         ],
     )
 
     extracted = extract_blunder_cards([game], player="Alice", now=t0)
-    assert [c.card_id for c in extracted] == ["train_game_1:ply:7", "train_game_1:ply:9"]
+    assert [c.card_id for c in extracted] == ["train_game_1:ply:7", "train_game_1:ply:11"]
+
+    # include_mistakes=False keeps only Blunders
+    blunders_only = extract_blunder_cards([game], player="Alice", include_mistakes=False, now=t0)
+    assert [c.card_id for c in blunders_only] == ["train_game_1:ply:7"]
 
     with Database(":memory:") as db:
         db.upsert_game(game)
@@ -189,6 +284,7 @@ def test_extract_blunder_cards_and_sqlite_trainer_lifecycle() -> None:
 
         added = trainer.sync_from_database(player="Alice", now=t0)
         assert added == 2
+        assert trainer.last_pruned_count == 0
         stats = trainer.get_stats(now=t0)
         assert stats.total_cards == 2
         assert stats.due_cards == 2
@@ -201,7 +297,7 @@ def test_extract_blunder_cards_and_sqlite_trainer_lifecycle() -> None:
         assert reviewed.easiness_factor == pytest.approx(2.6)
 
         due_now = trainer.get_due_cards(now=t0)
-        assert [c.card_id for c in due_now] == ["train_game_1:ply:9"]
+        assert [c.card_id for c in due_now] == ["train_game_1:ply:11"]
 
         # Re-syncing must be idempotent and MUST NOT overwrite review progress
         added_again = trainer.sync_from_database(player="Alice", now=t0)
@@ -218,3 +314,90 @@ def test_extract_blunder_cards_and_sqlite_trainer_lifecycle() -> None:
         # Deleting parent game cascades to puzzle_cards
         assert db.delete_game("train_game_1") is True
         assert trainer.get_stats(now=t0).total_cards == 0
+
+
+def test_sync_from_database_prunes_stale_non_qualifying_cards() -> None:
+    """sync_from_database removes stale Book/Inaccuracy/opponent cards while keeping valid SM-2 state."""
+    t0 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    fen_mate = "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 4 4"
+    fen_black = "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b KQkq - 3 3"
+
+    game = AnalyzedGame(
+        game_id="prune_game",
+        white="Alice",
+        black="Bob",
+        date="2026-11-30",
+        result="0-1",
+        moves=[
+            EvaluatedMove(
+                ply=6,
+                move_san="a6",
+                move_uci="a7a6",
+                fen_before=fen_black,
+                fen_after=fen_mate,
+                eval_expectation=0.05,
+                best_move_san="Nf6",
+                best_move_uci="g8f6",
+                classification=MoveClassification.BLUNDER,
+            ),
+            EvaluatedMove(
+                ply=7,
+                move_san="a3",
+                move_uci="a2a3",
+                fen_before=fen_mate,
+                fen_after=fen_mate,
+                eval_expectation=0.45,
+                best_move_san="Qxf7#",
+                best_move_uci="f3f7",
+                classification=MoveClassification.BLUNDER,
+            ),
+        ],
+    )
+
+    stale_inaccuracy = ReviewCard(
+        card_id="prune_game:ply:1",
+        game_id="prune_game",
+        ply=1,
+        fen=chess.STARTING_FEN,
+        played_move_uci="e2e4",
+        played_move_san="e4",
+        best_move_uci="d2d4",
+        best_move_san="d4",
+        classification="Inaccuracy",
+        next_review_at=t0,
+    )
+    stale_opponent = ReviewCard(
+        card_id="prune_game:ply:6",
+        game_id="prune_game",
+        ply=6,
+        fen=fen_black,
+        played_move_uci="a7a6",
+        played_move_san="a6",
+        best_move_uci="g8f6",
+        best_move_san="Nf6",
+        classification="Blunder",
+        next_review_at=t0,
+    )
+
+    with Database(":memory:") as db:
+        db.upsert_game(game)
+        # Seed two stale non-qualifying cards directly in SQLite
+        db.upsert_puzzle_card(stale_inaccuracy.to_dict())
+        db.upsert_puzzle_card(stale_opponent.to_dict())
+
+        trainer = SpacedRepetitionTrainer(db)
+        added = trainer.sync_from_database(player="Alice", now=t0)
+        assert added == 1
+        assert trainer.last_pruned_count == 2
+
+        remaining = trainer.get_due_cards(now=t0)
+        assert [c.card_id for c in remaining] == ["prune_game:ply:7"]
+
+        # Review the qualifying card, then re-sync to ensure progress stays intact
+        trainer.review_card("prune_game:ply:7", quality=4, now=t0)
+        assert trainer.sync_from_database(player="Alice", now=t0) == 0
+        assert trainer.last_pruned_count == 0
+        card = trainer.get_card("prune_game:ply:7")
+        assert card is not None
+        assert card.repetitions == 1
+

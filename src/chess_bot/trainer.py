@@ -15,9 +15,14 @@ import chess
 
 from chess_bot.database import Database
 from chess_bot.models import AnalyzedGame, MoveClassification
+from chess_bot.profile import compute_move_eval_loss
 
 DEFAULT_EASINESS_FACTOR: float = 2.5
 MIN_EASINESS_FACTOR: float = 1.3
+MIN_PUZZLE_WIN_PROB_LOSS: float = 0.15
+PUZZLE_ELIGIBLE_CLASSIFICATIONS: frozenset[MoveClassification] = frozenset(
+    {MoveClassification.BLUNDER, MoveClassification.MISTAKE}
+)
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -42,7 +47,7 @@ def _parse_utc_iso(raw: str) -> datetime:
 
 @dataclass(frozen=True)
 class ReviewCard:
-    """Spaced repetition flashcard representing a personal blunder or missed refutation."""
+    """Spaced repetition flashcard representing a personal blunder or high-impact mistake."""
 
     card_id: str
     game_id: str
@@ -220,10 +225,16 @@ def extract_blunder_cards(
     games: Sequence[AnalyzedGame],
     *,
     player: str | None = None,
-    include_mistakes: bool = False,
+    include_mistakes: bool = True,
+    min_win_prob_loss: float = MIN_PUZZLE_WIN_PROB_LOSS,
     now: datetime | None = None,
 ) -> list[ReviewCard]:
-    """Extract SM-2 puzzle cards from personal blunders and missed tactical refutations."""
+    """Extract SM-2 puzzle cards strictly from Blunder/Mistake moves with ``win_prob_loss >= 0.15``.
+
+    Never includes ``Best``, ``Great Move``, ``Excellent``, ``Good``, ``Inaccuracy``,
+    or ``Book`` moves. When ``player`` is specified, only moves played by that user
+    are extracted.
+    """
     created_at = _utc_now(now)
     target_player = player.strip().lower() if player and player.strip() else None
     eligible_classes = {MoveClassification.BLUNDER}
@@ -241,23 +252,31 @@ def extract_blunder_cards(
             else:
                 continue
 
-        for move in game.moves:
-            move_color = chess.WHITE if move.ply % 2 == 1 else chess.BLACK
+        ordered_moves = sorted(game.moves, key=lambda m: m.ply)
+        prev_move = None
+        for move in ordered_moves:
+            win_prob_loss = compute_move_eval_loss(move, prev_move)
+            prev_move = move
+
+            try:
+                board = chess.Board(move.fen_before)
+                move_color = board.turn
+            except ValueError:
+                continue
+
             if player_color is not None and move_color != player_color:
+                continue
+
+            if move.classification not in eligible_classes:
+                continue
+
+            if win_prob_loss is None or win_prob_loss < min_win_prob_loss - 1e-9:
                 continue
 
             if not move.best_move_uci or move.best_move_uci == move.move_uci:
                 continue
 
-            has_missed_refutation = any(
-                fact.lower().startswith("missed ") for fact in move.tactical_facts
-            )
-            is_eligible = (move.classification in eligible_classes) or has_missed_refutation
-            if not is_eligible:
-                continue
-
             try:
-                board = chess.Board(move.fen_before)
                 best_move = chess.Move.from_uci(move.best_move_uci)
                 if best_move not in board.legal_moves:
                     continue
@@ -275,7 +294,7 @@ def extract_blunder_cards(
                     played_move_san=move.move_san,
                     best_move_uci=move.best_move_uci,
                     best_move_san=best_move_san,
-                    classification=move.classification.value if move.classification else None,
+                    classification=move.classification.value,
                     tactical_facts=list(move.tactical_facts),
                     pv=list(move.pv),
                     easiness_factor=DEFAULT_EASINESS_FACTOR,
@@ -289,30 +308,44 @@ def extract_blunder_cards(
 
 
 class SpacedRepetitionTrainer:
-    """SQLite-backed SM-2 trainer for personal blunder and missed-refutation puzzles."""
+    """SQLite-backed SM-2 trainer for personal blunder and high-impact mistake puzzles."""
 
     def __init__(self, db: Database) -> None:
         """Bind the trainer to an open Database instance."""
         self.db = db
+        self.last_pruned_count: int = 0
 
     def sync_from_database(
         self,
         *,
         player: str | None = None,
-        include_mistakes: bool = False,
+        include_mistakes: bool = True,
+        min_win_prob_loss: float = MIN_PUZZLE_WIN_PROB_LOSS,
         now: datetime | None = None,
     ) -> int:
-        """Populate puzzle_cards from stored games without overwriting existing progress.
+        """Populate qualifying puzzle_cards and prune stale non-qualifying cards.
 
-        Returns the number of newly inserted cards.
+        Preserves existing SM-2 review progress on qualifying cards.
+        Returns the number of newly inserted cards and records the pruned count
+        in ``self.last_pruned_count``.
         """
         games = self.db.get_all_games(player=player)
         cards = extract_blunder_cards(
             games,
             player=player,
             include_mistakes=include_mistakes,
+            min_win_prob_loss=min_win_prob_loss,
             now=now,
         )
+        valid_ids = {card.card_id for card in cards}
+        existing_cards = self.db.list_puzzle_cards()
+        stale_ids = [
+            row["card_id"]
+            for row in existing_cards
+            if row["card_id"] not in valid_ids
+        ]
+        self.last_pruned_count = self.db.delete_puzzle_cards(stale_ids)
+
         inserted = 0
         for card in cards:
             if self.db.insert_puzzle_card_if_missing(card.to_dict()):
