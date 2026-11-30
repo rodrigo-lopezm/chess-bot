@@ -347,6 +347,21 @@ def handle_db(args: argparse.Namespace) -> int:
 # Subcommand: analyze
 # ============================================================================
 
+def _find_analyzed_game(
+    game_id: str,
+    db_path: Optional[str] = None,
+) -> Optional[AnalyzedGame]:
+    """Return an existing analyzed game from SQLite if the database file exists."""
+    resolved_path = db_path or os.environ.get("CHESS_BOT_DB_PATH", str(DEFAULT_DB_PATH))
+    if resolved_path == ":memory:" or not Path(resolved_path).is_file():
+        return None
+    with Database(resolved_path) as db:
+        existing = db.get_game(game_id)
+        if existing is not None and existing.analyzed:
+            return existing
+    return None
+
+
 def handle_analyze(args: argparse.Namespace) -> int:
     """Analyze a PGN game and optionally evaluate it with Stockfish or save it."""
     pgn_text = ""
@@ -358,19 +373,23 @@ def handle_analyze(args: argparse.Namespace) -> int:
         pgn_text = path.read_text(encoding="utf-8")
     elif args.pgn:
         pgn_text = args.pgn
-    elif args.username:
-        try:
-            pgns = ChessComClient().fetch_games(args.username, limit=1)
-        except (ValueError, httpx.HTTPError, OSError) as exc:
-            sys.stderr.write(f"Error fetching Chess.com games: {exc}\n")
-            return 1
-        if not pgns:
-            sys.stderr.write(f"Error: no archived games found for '{args.username}'.\n")
-            return 1
-        pgn_text = pgns[0]
     else:
-        sys.stderr.write("Error: specify --pgn, --file, or --username.\n")
-        return 1
+        resolved_username = (args.username or os.environ.get("CHESSCOM_USER") or "").strip() or None
+        if resolved_username:
+            try:
+                pgns = ChessComClient().fetch_games(resolved_username, limit=1)
+            except (ValueError, httpx.HTTPError, OSError) as exc:
+                sys.stderr.write(f"Error fetching Chess.com games: {exc}\n")
+                return 1
+            if not pgns:
+                sys.stderr.write(f"Error: no archived games found for '{resolved_username}'.\n")
+                return 1
+            pgn_text = pgns[0]
+        else:
+            sys.stderr.write(
+                "Error: specify --pgn, --file, or --username (or set CHESSCOM_USER).\n"
+            )
+            return 1
 
     parsed_game = chess.pgn.read_game(io.StringIO(pgn_text))
     if parsed_game is None:
@@ -389,12 +408,54 @@ def handle_analyze(args: argparse.Namespace) -> int:
     time_control = headers.get("TimeControl", None)
     game_id = args.game_id or headers.get("Link", f"{white}_vs_{black}_{date}".replace(" ", "_"))
 
+    if not getattr(args, "force", False):
+        cached_game = _find_analyzed_game(game_id, args.db)
+        if cached_game is not None:
+            if args.json:
+                out = cached_game.to_dict()
+                out["opening_match"] = opening_match.to_dict()
+                out["skipped"] = True
+                print(json.dumps(out, indent=2))
+                return 0
+
+            cached_tactical_summary = [
+                (m.ply, m.move_san, m.tactical_facts)
+                for m in cached_game.moves
+                if m.tactical_facts
+            ]
+            print(
+                f"=== Post-Game Analysis: {cached_game.white} vs {cached_game.black} (Skipped: already analyzed) ==="
+            )
+            print(f"Game ID:         {cached_game.game_id}")
+            print(f"Date:            {cached_game.date or date}")
+            print(f"Result:          {cached_game.result or result}")
+            print(f"ECO:             {cached_game.eco or opening_match.eco or 'N/A'}")
+            print(f"Opening:         {cached_game.opening_name or opening_match.name or 'Unknown'}")
+            print(f"Total Plies:     {len(cached_game.moves)}")
+            print("Engine Evaluation: Skipped (already analyzed in SQLite; pass --force to re-analyze)")
+            print(f"\nTactical Highlights ({len(cached_tactical_summary)} moves with tactical facts):")
+            if cached_tactical_summary:
+                for ply, san, facts in cached_tactical_summary:
+                    print(f"  Ply {ply:2d} ({san}):")
+                    for f in facts:
+                        print(f"    * {f}")
+            else:
+                print("  None detected.")
+            return 0
+
+    engine_path = (args.engine or os.environ.get("STOCKFISH_PATH") or "").strip() or None
+    multipv = getattr(args, "multipv", 1)
+
     try:
-        evaluator_context = (
-            StockfishEvaluator(args.engine, depth=args.depth)
-            if args.engine
-            else nullcontext(None)
-        )
+        if engine_path:
+            if multipv != 1:
+                evaluator_context = StockfishEvaluator(
+                    engine_path, depth=args.depth, multipv=multipv
+                )
+            else:
+                evaluator_context = StockfishEvaluator(engine_path, depth=args.depth)
+        else:
+            evaluator_context = nullcontext(None)
         with evaluator_context as evaluator:
             evaluated_moves, tactical_summary = _evaluate_game_moves(parsed_game, evaluator)
     except (OSError, chess.engine.EngineError, ValueError) as exc:
@@ -411,7 +472,7 @@ def handle_analyze(args: argparse.Namespace) -> int:
         opening_name=opening_match.name,
         result=result,
         pgn=pgn_text,
-        analyzed=args.engine is not None,
+        analyzed=engine_path is not None,
         moves=evaluated_moves,
     )
 
@@ -437,8 +498,8 @@ def handle_analyze(args: argparse.Namespace) -> int:
     print(f"Out of Book:     Ply {opening_match.out_of_book_ply or 'N/A'} ({opening_match.out_of_book_move or 'in book'})")
     print(f"Transposition:   {'Yes' if opening_match.is_transposition else 'No'}")
     print(f"Total Plies:     {len(evaluated_moves)}")
-    if args.engine is None:
-        print("Engine Evaluation: Not run (pass --engine to enable Stockfish)")
+    if engine_path is None:
+        print("Engine Evaluation: Not run (pass --engine or set STOCKFISH_PATH to enable Stockfish)")
 
     print(f"\nTactical Highlights ({len(tactical_summary)} moves with tactical facts):")
     if tactical_summary:
@@ -465,8 +526,27 @@ def _evaluate_game_moves(
         move = node.move
         fen_before = board.fen()
         san = board.san(move)
-        facts = extract_tactical_facts(board_before=board, move=move)
         engine_result = evaluator.evaluate_move(board, move) if evaluator is not None else None
+
+        best_move: chess.Move | None = None
+        if engine_result is not None and engine_result.best_move_uci is not None:
+            try:
+                candidate = chess.Move.from_uci(engine_result.best_move_uci)
+            except ValueError:
+                candidate = None
+            if candidate is not None and candidate in board.legal_moves:
+                best_move = candidate
+
+        facts = extract_tactical_facts(
+            board_before=board,
+            move=move,
+            best_move=best_move,
+            score_cp_before=engine_result.score_cp_before if engine_result else None,
+            score_cp_after=engine_result.score_cp if engine_result else None,
+            score_mate_before=engine_result.score_mate_before if engine_result else None,
+            score_mate_after=engine_result.score_mate if engine_result else None,
+            pv=engine_result.pv if engine_result else None,
+        )
         board.push(move)
 
         evaluated_moves.append(
@@ -536,13 +616,30 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_source.add_argument("--pgn", type=str, help="PGN game string")
     analyze_source.add_argument("--file", type=str, help="Path to PGN file")
     analyze_source.add_argument(
-        "--username", type=str, help="Fetch the user's most recent public Chess.com game"
+        "--username",
+        type=str,
+        help="Fetch the user's most recent public Chess.com game (default: $CHESSCOM_USER)",
     )
     p_analyze.add_argument("--game-id", type=str, help="Custom game ID (default: White_vs_Black_Date)")
     p_analyze.add_argument("--save", action="store_true", help="Persist analyzed game into SQLite database")
     p_analyze.add_argument("--db", type=str, help="Path to SQLite database file")
-    p_analyze.add_argument("--engine", type=str, help="Stockfish-compatible UCI executable")
+    p_analyze.add_argument(
+        "--engine",
+        type=str,
+        help="Stockfish-compatible UCI executable (default: $STOCKFISH_PATH)",
+    )
     p_analyze.add_argument("--depth", type=int, default=12, help="Engine search depth (default: 12)")
+    p_analyze.add_argument(
+        "--multipv",
+        type=int,
+        default=1,
+        help="Number of MultiPV lines to request from the engine (default: 1)",
+    )
+    p_analyze.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-analyze even if an analyzed record already exists in SQLite",
+    )
     p_analyze.add_argument("--json", action="store_true", help="Output result as JSON")
 
     return parser

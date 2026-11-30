@@ -333,3 +333,171 @@ def test_analyze_chesscom_username_is_mocked(
 
     assert ret == 0
     assert json.loads(captured.out)["white"] == "Alice"
+
+
+def test_analyze_forwards_engine_output_to_tactical_facts(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify cli passes best_move, pv, and score_mate from engine into extract_tactical_facts."""
+    # Position where White plays a3 instead of winning, allowing forced mate in 2 via PV/score_mate
+    pgn = """[FEN "3r2k1/5ppp/8/8/8/8/P3QPPP/6K1 w - - 0 1"]
+[SetUp "1"]
+
+1. a3"""
+
+    class FakeMateEvaluator:
+        def __init__(self, engine_path: str, depth: int) -> None:
+            self.engine_path = engine_path
+            self.depth = depth
+
+        def __enter__(self) -> FakeMateEvaluator:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def evaluate_move(self, board: object, move: object) -> MoveEvaluation:
+            return MoveEvaluation(
+                score_cp=None,
+                score_mate=-2,
+                wdl_win=0.0,
+                wdl_draw=0.0,
+                wdl_loss=1.0,
+                eval_expectation=0.0,
+                best_move_san="Qe8+",
+                best_move_uci="e2e8",
+                classification=MoveClassification.BLUNDER,
+                pv=["Rd1+", "Qe1", "Rxe1#"],
+                score_cp_before=500,
+                score_mate_before=None,
+            )
+
+    monkeypatch.setattr("chess_bot.cli.StockfishEvaluator", FakeMateEvaluator)
+    ret = main(["analyze", "--pgn", pgn, "--engine", "mock-sf", "--json"])
+    captured = capsys.readouterr()
+
+    assert ret == 0
+    result = json.loads(captured.out)
+    facts = result["moves"][0]["tactical_facts"]
+    assert any("Allowed forced mate in 2" in fact for fact in facts)
+    assert any("Missed checkmate" in fact or "Missed tactical punish" in fact for fact in facts)
+
+
+def test_analyze_env_defaults_stockfish_path_and_chesscom_user(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Resolve CHESSCOM_USER and STOCKFISH_PATH when CLI flags are omitted."""
+    seen: dict[str, str] = {}
+
+    class FakeClient:
+        def fetch_games(self, username: str, limit: int | None = None) -> list[str]:
+            seen["username"] = username
+            return ['[White "EnvUser"]\n[Black "Opponent"]\n\n1. e4']
+
+    class FakeEvaluator:
+        def __init__(self, engine_path: str, depth: int) -> None:
+            seen["engine_path"] = engine_path
+
+        def __enter__(self) -> FakeEvaluator:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def evaluate_move(self, board: object, move: object) -> MoveEvaluation:
+            return MoveEvaluation(
+                score_cp=20,
+                score_mate=None,
+                wdl_win=0.4,
+                wdl_draw=0.5,
+                wdl_loss=0.1,
+                eval_expectation=0.65,
+                best_move_san="e4",
+                best_move_uci="e2e4",
+                classification=MoveClassification.BEST,
+                pv=["e5"],
+            )
+
+    monkeypatch.setenv("CHESSCOM_USER", "env_chess_user")
+    monkeypatch.setenv("STOCKFISH_PATH", "/env/stockfish")
+    monkeypatch.setattr("chess_bot.cli.ChessComClient", FakeClient)
+    monkeypatch.setattr("chess_bot.cli.StockfishEvaluator", FakeEvaluator)
+
+    ret = main(["analyze", "--json"])
+    captured = capsys.readouterr()
+
+    assert ret == 0
+    assert seen == {"username": "env_chess_user", "engine_path": "/env/stockfish"}
+    data = json.loads(captured.out)
+    assert data["white"] == "EnvUser"
+    assert data["analyzed"] is True
+
+
+def test_analyze_skips_already_analyzed_game_unless_forced(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Skip duplicate Stockfish analysis for analyzed SQLite games unless --force is passed."""
+    db_file = tmp_path / "cache.db"
+    pgn = '[White "Alice"]\n[Black "Bob"]\n\n1. e4'
+    engine_runs = 0
+
+    class CountingEvaluator:
+        def __init__(self, engine_path: str, depth: int) -> None:
+            nonlocal engine_runs
+            engine_runs += 1
+
+        def __enter__(self) -> CountingEvaluator:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def evaluate_move(self, board: object, move: object) -> MoveEvaluation:
+            return MoveEvaluation(
+                score_cp=30,
+                score_mate=None,
+                wdl_win=0.45,
+                wdl_draw=0.45,
+                wdl_loss=0.10,
+                eval_expectation=0.675,
+                best_move_san="e4",
+                best_move_uci="e2e4",
+                classification=MoveClassification.BEST,
+                pv=["e5"],
+            )
+
+    monkeypatch.setattr("chess_bot.cli.StockfishEvaluator", CountingEvaluator)
+
+    # First run analyzes and saves to SQLite
+    ret1 = main([
+        "analyze", "--pgn", pgn, "--game-id", "cached_game",
+        "--engine", "mock-sf", "--save", "--db", str(db_file), "--json",
+    ])
+    out1 = json.loads(capsys.readouterr().out)
+    assert ret1 == 0
+    assert engine_runs == 1
+    assert out1["analyzed"] is True
+    assert "skipped" not in out1
+
+    # Second run skips Stockfish completely
+    ret2 = main([
+        "analyze", "--pgn", pgn, "--game-id", "cached_game",
+        "--engine", "mock-sf", "--save", "--db", str(db_file), "--json",
+    ])
+    out2 = json.loads(capsys.readouterr().out)
+    assert ret2 == 0
+    assert engine_runs == 1
+    assert out2["skipped"] is True
+    assert out2["game_id"] == "cached_game"
+
+    # Third run with --force re-runs Stockfish
+    ret3 = main([
+        "analyze", "--pgn", pgn, "--game-id", "cached_game",
+        "--engine", "mock-sf", "--save", "--db", str(db_file), "--force", "--json",
+    ])
+    out3 = json.loads(capsys.readouterr().out)
+    assert ret3 == 0
+    assert engine_runs == 2
+    assert "skipped" not in out3
