@@ -177,6 +177,11 @@ uv run chess-bot db delete --game-id "<GAME_ID>"
 
 Pass `--db /path/to/custom.db` or set `CHESS_BOT_DB_PATH` to override the default `data/chess_bot.db` location.
 
+## Support:
+If `chess-bot` helped you spot a blunder or saved you from tilt, feel free to buy me a coffee:
+
+<a href="https://www.buymeacoffee.com/rlopez" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="45" /></a>
+
 ## Roadmap Status
 
 | Phase | Scope | Status |
