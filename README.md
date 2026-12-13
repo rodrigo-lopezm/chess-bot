@@ -180,7 +180,10 @@ Pass `--db /path/to/custom.db` or set `CHESS_BOT_DB_PATH` to override the defaul
 ## Support:
 If `chess-bot` helped you spot a blunder or saved you from tilt, feel free to buy me a coffee:
 
+<a href="https://github.com/sponsors/rodrigo-lopezm" target="_blank"><img src="https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" height="40" alt="GitHub Sponsors" /></a>   
 <a href="https://www.buymeacoffee.com/rlopez" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="45" /></a>
+
+
 
 ## Roadmap Status
 
